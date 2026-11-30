@@ -50,42 +50,44 @@ pub fn parse(arguments: impl IntoIterator<Item = OsString>) -> Result<Command, C
             ));
         }
         [command, ..] if command == "tenant" => {
-            return parse_query(arguments.into_iter().skip(1), false, |query, refresh, _| {
+            return parse_query(arguments.into_iter().skip(1), false, |parsed, refresh| {
+                let query = match parsed {
+                    ParsedQuery::Interactive => None,
+                    ParsedQuery::Switch(query) => Some(query),
+                    ParsedQuery::Previous | ParsedQuery::Current(_) => {
+                        unreachable!("top-level shortcuts are disabled in tenant mode")
+                    }
+                };
                 Ok(Command::Tenant { query, refresh })
             });
         }
         _ => {}
     }
 
-    parse_query(arguments, true, |query, refresh, kind| {
-        match (kind, query) {
-            (QueryKind::Current, Some(_)) => Err(CliError(
-                "'--current' cannot be combined with a query; run 'azc --help' for usage"
-                    .to_owned(),
-            )),
-            (QueryKind::Current, None) => Ok(Command::Current { refresh }),
-            (QueryKind::Previous, Some(_)) => {
-                Err(CliError("cannot combine '--current' with '-'".to_owned()))
-            }
-            (QueryKind::Previous, None) => Ok(Command::Previous { refresh }),
-            (QueryKind::Normal, Some(query)) => Ok(Command::Switch { query, refresh }),
-            (QueryKind::Normal, None) => Ok(Command::Interactive { refresh }),
-        }
+    parse_query(arguments, true, |parsed, refresh| match parsed {
+        ParsedQuery::Current(Some(_)) => Err(CliError(
+            "'--current' cannot be combined with a query; run 'azc --help' for usage".to_owned(),
+        )),
+        ParsedQuery::Current(None) => Ok(Command::Current { refresh }),
+        ParsedQuery::Previous => Ok(Command::Previous { refresh }),
+        ParsedQuery::Switch(query) => Ok(Command::Switch { query, refresh }),
+        ParsedQuery::Interactive => Ok(Command::Interactive { refresh }),
     })
 }
 
-#[derive(Clone, Copy, Eq, PartialEq)]
-enum QueryKind {
-    Normal,
+#[derive(Debug, Eq, PartialEq)]
+enum ParsedQuery {
+    Interactive,
+    Switch(String),
     Previous,
-    Current,
+    Current(Option<String>),
 }
 
 /// Parses the options and query words shared by the top-level command and `tenant`.
 fn parse_query(
     arguments: impl IntoIterator<Item = String>,
     top_level: bool,
-    command: impl FnOnce(Option<String>, bool, QueryKind) -> Result<Command, CliError>,
+    command: impl FnOnce(ParsedQuery, bool) -> Result<Command, CliError>,
 ) -> Result<Command, CliError> {
     let mut refresh = false;
     let mut current = false;
@@ -120,13 +122,17 @@ fn parse_query(
 
     if current {
         let query = (!query_parts.is_empty()).then(|| query_parts.join(" "));
-        return command(query, refresh, QueryKind::Current);
+        return command(ParsedQuery::Current(query), refresh);
     }
     if dash_tokens == 1 && query_parts.len() == 1 {
-        return command(None, refresh, QueryKind::Previous);
+        return command(ParsedQuery::Previous, refresh);
     }
-    let query = (!query_parts.is_empty()).then(|| query_parts.join(" "));
-    command(query, refresh, QueryKind::Normal)
+    let parsed = if query_parts.is_empty() {
+        ParsedQuery::Interactive
+    } else {
+        ParsedQuery::Switch(query_parts.join(" "))
+    };
+    command(parsed, refresh)
 }
 
 pub fn help() -> &'static str {

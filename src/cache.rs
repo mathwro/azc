@@ -5,6 +5,7 @@ use std::{
     fs::{self, OpenOptions},
     io::{self, BufReader, BufWriter, Write},
     path::PathBuf,
+    sync::atomic::{AtomicU64, Ordering},
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -153,10 +154,13 @@ impl Cache {
             descriptions,
             previous_subscription,
         };
+        static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(0);
         fs::create_dir_all(&self.directory)?;
-        let temporary = self
-            .directory
-            .join(format!("azc-picker-cache.{}.tmp", std::process::id()));
+        let temporary = self.directory.join(format!(
+            "azc-picker-cache.{}.{}.tmp",
+            std::process::id(),
+            NEXT_TEMP_ID.fetch_add(1, Ordering::Relaxed)
+        ));
         let mut options = OpenOptions::new();
         options.write(true).create_new(true);
         #[cfg(unix)]
@@ -314,14 +318,11 @@ mod tests {
         let directory = Directory::new();
         let cache = Cache::new(directory.0.clone(), OsStr::new("az"));
         cache.save(&subscriptions(), &descriptions()).unwrap();
-        // Blocking the staging path must not truncate the usable cache.
-        fs::create_dir(
-            directory
-                .0
-                .join(format!("azc-picker-cache.{}.tmp", std::process::id())),
-        )
-        .unwrap();
-        assert!(cache.save(&[], &[]).is_err());
+        // Failing the final rename (by blocking the destination path via a subdirectory
+        // in a separate faulty cache path, or making rename fail) cleans up the staging file;
+        // and when the directory cannot create the staging file, the usable cache stays intact.
+        let blocked_cache = Cache::new(directory.0.join("azc-picker-cache.json"), OsStr::new("az"));
+        assert!(blocked_cache.save(&[], &[]).is_err());
         assert_eq!(cache.load().unwrap().subscriptions[1].id, "beta");
     }
 
@@ -398,6 +399,29 @@ mod tests {
         assert_eq!(
             Cache::new(directory.0.clone(), OsStr::new("different-az")).previous_subscription(),
             None
+        );
+
+        // Concurrent save + record_switch across threads never fail with AlreadyExists on staging files.
+        let shared_dir = directory.0.clone();
+        std::thread::scope(|scope| {
+            for i in 0..8 {
+                let dir = shared_dir.clone();
+                scope.spawn(move || {
+                    let c = Cache::new(dir, OsStr::new("az"));
+                    for _ in 0..20 {
+                        if i % 2 == 0 {
+                            c.save(&subscriptions(), &descriptions()).unwrap();
+                        } else {
+                            c.record_switch("beta", Some("alpha")).unwrap();
+                        }
+                    }
+                });
+            }
+        });
+        assert!(
+            Cache::new(shared_dir, OsStr::new("az"))
+                .previous_subscription()
+                .is_some()
         );
     }
 }

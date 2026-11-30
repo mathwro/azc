@@ -254,12 +254,12 @@ class ContextSwitching(unittest.TestCase):
         self.assert_calls('prod-id')
 
     def test_current_and_previous_subscription_commands(self):
-        # Fresh directory before any switch: `azc -` fails with a clear error and does not call `account set`.
+        # Fresh directory before any switch: `azc -` fails fast without spawning Azure CLI at all!
         no_prev = subprocess.run([str(BINARY), '-'], env=self.env,
                                  capture_output=True, text=True, timeout=10)
         self.assertNotEqual(no_prev.returncode, 0)
         self.assertIn('azc: no previous subscription recorded yet', no_prev.stderr)
-        self.assert_calls()
+        self.assertFalse(self.log.exists())
 
         for flag in ['--current', '-c']:
             current = subprocess.run([str(BINARY), flag], env=self.env,

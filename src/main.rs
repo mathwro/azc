@@ -18,7 +18,7 @@ use azure::{AzureCli, AzureError};
 use cache::Cache;
 use cli::Command;
 use matcher::{MatchError, unique_match, unique_tenant_match};
-use model::{Subscription, TenantDescription, tenants_from_subscriptions};
+use model::{Subscription, TenantDescription, active_subscription_id, tenants_from_subscriptions};
 
 fn main() -> ExitCode {
     match run() {
@@ -56,48 +56,41 @@ fn run() -> Result<(), Box<dyn Error>> {
             azure = AzureCli::from_env();
             let previous_id = Cache::for_azure(azure.executable())
                 .and_then(|cache| cache.previous_subscription());
+            let previous_id = require_previous_subscription_id(previous_id.as_deref())?;
             let subscriptions = azure.list_subscriptions(refresh)?;
-            let previous_active = active_subscription_id(&subscriptions);
-            let target =
-                resolve_previous_subscription(previous_id.as_deref(), &subscriptions)?.clone();
+            let previous_active = active_subscription_id(&subscriptions).map(str::to_owned);
+            let target = resolve_previous_subscription(Some(previous_id), &subscriptions)?.clone();
             (Some(target), previous_active, false)
         }
         Command::Interactive { refresh } => {
             azure = AzureCli::from_env();
             let choice = tui::choose_subscription(azure.clone(), refresh)?;
-            (
-                choice.as_ref().map(|c| c.selected.clone()),
-                choice.and_then(|c| c.previous_active_id),
-                false,
-            )
+            resolve_picker_choice(&azure, choice, false)
         }
         Command::Switch { query, refresh } => {
             azure = AzureCli::from_env();
             let subscriptions = azure.list_subscriptions(refresh)?;
-            let initial_active = active_subscription_id(&subscriptions);
-            let (selected, previous_active) = match unique_match(&query, &subscriptions) {
-                Ok(subscription) => (Some(subscription.clone()), initial_active),
+            let initial_active = active_subscription_id(&subscriptions).map(str::to_owned);
+            match unique_match(&query, &subscriptions) {
+                Ok(subscription) => (Some(subscription.clone()), initial_active, false),
                 Err(error) => {
                     let choice =
                         recover_in_picker(&azure, error, subscriptions, None, query, false)?;
-                    (
-                        choice.as_ref().map(|c| c.selected.clone()),
-                        choice.and_then(|c| c.previous_active_id),
-                    )
+                    resolve_picker_choice(&azure, choice, false)
                 }
-            };
-            (selected, previous_active, false)
+            }
         }
         Command::Tenant { query, refresh } => {
             azure = AzureCli::from_env();
-            let (selected, previous_active) = if let Some(query) = query {
+            if let Some(query) = query {
                 let (subscriptions, descriptions) = load_tenant_query_accounts(&azure, refresh)?;
-                let initial_active = active_subscription_id(&subscriptions);
+                let initial_active = active_subscription_id(&subscriptions).map(str::to_owned);
                 let tenants = tenants_from_subscriptions(&subscriptions, &descriptions);
                 match unique_tenant_match(&query, &tenants) {
                     Ok(tenant) => (
                         Some(subscriptions[tenant.subscription_index].clone()),
                         initial_active,
+                        true,
                     ),
                     Err(error) => {
                         let choice = recover_in_picker(
@@ -108,20 +101,13 @@ fn run() -> Result<(), Box<dyn Error>> {
                             query,
                             true,
                         )?;
-                        (
-                            choice.as_ref().map(|c| c.selected.clone()),
-                            choice.and_then(|c| c.previous_active_id),
-                        )
+                        resolve_picker_choice(&azure, choice, true)
                     }
                 }
             } else {
                 let choice = tui::choose_tenant(azure.clone(), refresh)?;
-                (
-                    choice.as_ref().map(|c| c.selected.clone()),
-                    choice.and_then(|c| c.previous_active_id),
-                )
-            };
-            (selected, previous_active, true)
+                resolve_picker_choice(&azure, choice, true)
+            }
         }
     };
 
@@ -174,30 +160,40 @@ fn switched_message(subscription: &Subscription, tenant_mode: bool) -> String {
     }
 }
 
-fn active_subscription_id(subscriptions: &[Subscription]) -> Option<String> {
-    previous_id_to_record(subscriptions, "").map(str::to_owned)
+fn resolve_picker_choice(
+    azure: &AzureCli,
+    choice: Option<tui::PickerChoice>,
+    tenant_mode: bool,
+) -> (Option<Subscription>, Option<String>, bool) {
+    let Some(choice) = choice else {
+        return (None, None, tenant_mode);
+    };
+    let previous_active_id = if choice.from_cache {
+        azure
+            .list_subscriptions(false)
+            .ok()
+            .and_then(|subs| active_subscription_id(&subs).map(str::to_owned))
+            .or(choice.previous_active_id)
+    } else {
+        choice.previous_active_id
+    };
+    (Some(choice.selected), previous_active_id, tenant_mode)
 }
 
-fn previous_id_to_record<'a>(
-    subscriptions: &'a [Subscription],
-    selected_id: &str,
-) -> Option<&'a str> {
-    subscriptions
-        .iter()
-        .find(|subscription| subscription.is_default)
-        .map(|subscription| subscription.id.as_str())
-        .filter(|&id| id != selected_id)
+fn require_previous_subscription_id(previous_id: Option<&str>) -> Result<&str, Box<dyn Error>> {
+    previous_id
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .ok_or_else(|| {
+            "no previous subscription recorded yet; switch to another subscription first".into()
+        })
 }
 
 fn resolve_previous_subscription<'a>(
     previous_id: Option<&str>,
     subscriptions: &'a [Subscription],
 ) -> Result<&'a Subscription, Box<dyn Error>> {
-    let Some(previous_id) = previous_id.filter(|id| !id.trim().is_empty()) else {
-        return Err(
-            "no previous subscription recorded yet; switch to another subscription first".into(),
-        );
-    };
+    let previous_id = require_previous_subscription_id(previous_id)?;
     subscriptions
         .iter()
         .find(|subscription| subscription.id.eq_ignore_ascii_case(previous_id))
@@ -213,7 +209,9 @@ fn current_context_message(
     subscriptions: &[Subscription],
     descriptions: &[TenantDescription],
 ) -> Result<String, Box<dyn Error>> {
-    let Some(current) = subscriptions.iter().find(|sub| sub.is_default) else {
+    let Some(current) = active_subscription_id(subscriptions)
+        .and_then(|id| subscriptions.iter().find(|sub| sub.id == id))
+    else {
         return Err("no active Azure CLI subscription found; run 'az login' or 'azc'".into());
     };
     let tenant_id = current.tenant_id.trim();
@@ -324,7 +322,7 @@ fn confirm_reauthentication(
 
 #[cfg(test)]
 mod tests {
-    use super::switched_message;
+    use super::{AzureCli, switched_message};
     use crate::model::Subscription;
 
     #[test]
@@ -397,13 +395,34 @@ mod tests {
         );
         assert!(super::resolve_previous_subscription(Some("   "), &subscriptions).is_err());
         assert_eq!(
-            super::previous_id_to_record(&subscriptions, "beta-id"),
+            super::active_subscription_id(&subscriptions),
             Some("alpha-id")
         );
-        assert_eq!(
-            super::previous_id_to_record(&subscriptions, "alpha-id"),
-            None
-        );
+        // Cached picker choice queries Azure CLI for live active subscription ID instead of trusting stale cache.
+        let fake_choice = crate::tui::PickerChoice {
+            selected: subscriptions[1].clone(),
+            previous_active_id: Some("stale-cached-id".to_owned()),
+            from_cache: false,
+        };
+        let (_, non_cached_prev, _) =
+            super::resolve_picker_choice(&AzureCli::from_env(), Some(fake_choice.clone()), false);
+        assert_eq!(non_cached_prev.as_deref(), Some("stale-cached-id"));
+
+        #[cfg(unix)]
+        {
+            let fake = tenant_query_loading::FakeAzure::new(
+                r#"#!/bin/sh
+printf '[{"id":"live-active-id","name":"Live","tenantId":"tenant-a","isDefault":true}]\n'
+"#,
+            );
+            let cached_choice = crate::tui::PickerChoice {
+                from_cache: true,
+                ..fake_choice
+            };
+            let (_, cached_prev, _) =
+                super::resolve_picker_choice(&fake.azure, Some(cached_choice), false);
+            assert_eq!(cached_prev.as_deref(), Some("live-active-id"));
+        }
     }
 
     #[cfg(unix)]
@@ -425,14 +444,14 @@ mod tests {
             time::Instant,
         };
 
-        struct FakeAzure {
+        pub(super) struct FakeAzure {
             directory: PathBuf,
-            azure: AzureCli,
+            pub(super) azure: AzureCli,
             _guard: MutexGuard<'static, ()>,
         }
 
         impl FakeAzure {
-            fn new(script_body: &str) -> Self {
+            pub(super) fn new(script_body: &str) -> Self {
                 let guard = crate::azure::tests::SCRIPT_LOCK
                     .lock()
                     .unwrap_or_else(|error| error.into_inner());

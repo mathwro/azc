@@ -21,8 +21,10 @@ use unicode_width::UnicodeWidthChar;
 use crate::{
     azure::AzureCli,
     cache::Cache,
-    matcher::{ranked_indices, ranked_tenant_indices},
-    model::{Subscription, Tenant, TenantDescription, tenants_from_subscriptions},
+    matcher::{name_fragments, ranked_indices, ranked_tenant_indices},
+    model::{
+        Subscription, Tenant, TenantDescription, active_subscription_id, tenants_from_subscriptions,
+    },
 };
 
 enum InitialLoad {
@@ -48,6 +50,7 @@ struct AccountLoader {
 pub struct PickerChoice {
     pub selected: Subscription,
     pub previous_active_id: Option<String>,
+    pub from_cache: bool,
 }
 
 pub fn choose_subscription(
@@ -173,16 +176,16 @@ fn load_accounts(
                     .is_ok();
             }
         };
-        // Save and publish subscriptions before waiting for tenant metadata, keeping
-        // previous tenant labels in case the user switches before metadata arrives.
-        if let Some(cache) = cache {
-            let _ = cache.save(&subscriptions, &previous_descriptions);
-        }
+        // Publish subscriptions before waiting for tenant metadata, only writing the
+        // cache while the picker is still listening so a quick switch is not overwritten.
         if sender
             .send(LoadedAccounts::Subscriptions(Arc::clone(&subscriptions)))
             .is_err()
         {
             return false;
+        }
+        if let Some(cache) = cache {
+            let _ = cache.save(&subscriptions, &previous_descriptions);
         }
         let descriptions = match tenants {
             Some(handle) => handle
@@ -191,10 +194,16 @@ fn load_accounts(
             None => azure.list_tenants(),
         }
         .unwrap_or_default();
+        if sender
+            .send(LoadedAccounts::Tenants(descriptions.clone()))
+            .is_err()
+        {
+            return false;
+        }
         if let Some(cache) = cache {
             let _ = cache.save(&subscriptions, &descriptions);
         }
-        sender.send(LoadedAccounts::Tenants(descriptions)).is_ok()
+        true
     })
 }
 
@@ -274,6 +283,7 @@ struct App {
     descriptions: Vec<TenantDescription>,
     has_accounts: bool,
     cached: bool,
+    user_interacted: bool,
     tenants: Vec<Tenant>,
     filtered: Vec<usize>,
     query: String,
@@ -300,6 +310,7 @@ impl App {
             descriptions: Vec::new(),
             has_accounts: false,
             cached: false,
+            user_interacted: false,
             tenants: Vec::new(),
             filtered: Vec::new(),
             query: String::new(),
@@ -328,6 +339,7 @@ impl App {
     ) -> Self {
         let mut app = Self::new(tenant_mode);
         app.scope_active = false;
+        app.user_interacted = true;
         app.load_state = if descriptions.is_none() {
             LoadState::LoadingTenants { refreshing: false }
         } else {
@@ -476,7 +488,10 @@ impl App {
                             .position(|&index| self.tenants[index].id.eq_ignore_ascii_case(id))
                     })
                     .or_else(|| {
-                        (replacing_cached_snapshot && !self.filtered.is_empty()).then_some(0)
+                        (replacing_cached_snapshot
+                            && !self.user_interacted
+                            && !self.filtered.is_empty())
+                        .then_some(0)
                     })
             } else {
                 selected_id
@@ -486,7 +501,10 @@ impl App {
                             .position(|&index| self.subscriptions[index].id == id)
                     })
                     .or_else(|| {
-                        (replacing_cached_snapshot && !self.filtered.is_empty()).then_some(0)
+                        (replacing_cached_snapshot
+                            && !self.user_interacted
+                            && !self.filtered.is_empty())
+                        .then_some(0)
                     })
             };
             self.list_state.select(selected);
@@ -506,6 +524,7 @@ impl App {
                 .contains(KeyModifiers::CONTROL | KeyModifiers::ALT)
             && !character.is_control()
         {
+            self.user_interacted = true;
             self.query.push(character);
             self.refresh_filter();
             return None;
@@ -513,14 +532,17 @@ impl App {
         if key.modifiers.contains(KeyModifiers::ALT) {
             match key.code {
                 KeyCode::Char('j') => {
+                    self.user_interacted = true;
                     self.next();
                     return None;
                 }
                 KeyCode::Char('k') => {
+                    self.user_interacted = true;
                     self.previous();
                     return None;
                 }
                 KeyCode::Backspace => {
+                    self.user_interacted = true;
                     self.delete_word();
                     return None;
                 }
@@ -537,16 +559,19 @@ impl App {
                     Some(Action::Refresh)
                 }
                 KeyCode::Char('t') if self.shortlist.is_none() => {
+                    self.user_interacted = true;
                     self.tenant_mode = !self.tenant_mode;
                     self.query.clear();
                     self.refresh_filter();
                     None
                 }
                 KeyCode::Char('a') if self.shortlist.is_none() && !self.tenant_mode => {
+                    self.user_interacted = true;
                     self.toggle_all_tenants();
                     None
                 }
                 KeyCode::Char('b') if self.shortlist.is_some() => {
+                    self.user_interacted = true;
                     let selected = self
                         .list_state
                         .selected()
@@ -565,19 +590,23 @@ impl App {
                     None
                 }
                 KeyCode::Char('u') => {
+                    self.user_interacted = true;
                     self.query.clear();
                     self.refresh_filter();
                     None
                 }
                 KeyCode::Char('w') => {
+                    self.user_interacted = true;
                     self.delete_word();
                     None
                 }
                 KeyCode::Char('n') => {
+                    self.user_interacted = true;
                     self.next();
                     None
                 }
                 KeyCode::Char('p') => {
+                    self.user_interacted = true;
                     self.previous();
                     None
                 }
@@ -589,6 +618,7 @@ impl App {
             KeyCode::Esc => Some(Action::Cancel),
             KeyCode::Enter if self.selected().is_some() => {
                 if self.tenant_mode && self.shortlist.is_none() {
+                    self.user_interacted = true;
                     self.tenant_scope = Some(self.selected()?.tenant_id.trim().to_owned());
                     self.scope_active = true;
                     self.tenant_mode = false;
@@ -604,35 +634,43 @@ impl App {
                 }
             }
             KeyCode::Up => {
+                self.user_interacted = true;
                 self.previous();
                 None
             }
             KeyCode::Down => {
+                self.user_interacted = true;
                 self.next();
                 None
             }
             KeyCode::PageUp => {
+                self.user_interacted = true;
                 self.page_up();
                 None
             }
             KeyCode::PageDown => {
+                self.user_interacted = true;
                 self.page_down();
                 None
             }
             KeyCode::Home => {
+                self.user_interacted = true;
                 self.select_first();
                 None
             }
             KeyCode::End => {
+                self.user_interacted = true;
                 self.select_last();
                 None
             }
             KeyCode::Backspace => {
+                self.user_interacted = true;
                 self.query.pop();
                 self.refresh_filter();
                 None
             }
             KeyCode::Char(character) if !key.modifiers.contains(KeyModifiers::ALT) => {
+                self.user_interacted = true;
                 self.query.push(character);
                 self.refresh_filter();
                 None
@@ -643,6 +681,7 @@ impl App {
 
     fn append_query(&mut self, text: &str) {
         self.pending_switch = None;
+        self.user_interacted = true;
         self.query
             .extend(text.chars().filter(|character| !character.is_control()));
         self.refresh_filter();
@@ -689,14 +728,11 @@ impl App {
 
     fn choice(&self) -> Option<PickerChoice> {
         let selected = self.selected()?.clone();
-        let previous_active_id = self
-            .subscriptions
-            .iter()
-            .find(|sub| sub.is_default)
-            .map(|sub| sub.id.clone());
+        let previous_active_id = active_subscription_id(&self.subscriptions).map(str::to_owned);
         Some(PickerChoice {
             selected,
             previous_active_id,
+            from_cache: self.cached,
         })
     }
 
@@ -955,7 +991,8 @@ fn render_list(frame: &mut Frame, app: &mut App, area: Rect) {
 
     let end = (offset + visible_capacity).min(total_filtered);
     let visible_slice = &app.filtered[offset..end];
-    let needles = highlight_needles(&app.query);
+    let name_needles = highlight_name_needles(&app.query);
+    let exact_needles = highlight_exact_needles(&app.query);
 
     let items = if app.tenant_mode {
         visible_slice
@@ -976,12 +1013,12 @@ fn render_list(frame: &mut Frame, app: &mut App, area: Rect) {
                 let label = tenant.label();
                 let mut top_spans = Vec::with_capacity(4);
                 top_spans.push(Span::styled(marker, marker_style));
-                push_highlighted_spans(&mut top_spans, &label, id_style, &needles);
+                push_highlighted_spans(&mut top_spans, &label, id_style, &name_needles);
 
                 let mut bottom_spans = Vec::with_capacity(4);
                 let muted = Style::new().fg(Color::DarkGray);
                 bottom_spans.push(Span::styled("  ", muted));
-                push_highlighted_spans(&mut bottom_spans, &tenant.id, muted, &needles);
+                push_highlighted_spans(&mut bottom_spans, &tenant.id, muted, &exact_needles);
                 bottom_spans.push(Span::styled(
                     format!(" · {} subscription(s)", tenant.subscription_count),
                     muted,
@@ -1013,9 +1050,9 @@ fn render_list(frame: &mut Frame, app: &mut App, area: Rect) {
                 let muted = Style::new().fg(Color::DarkGray);
                 let mut spans = Vec::with_capacity(6);
                 spans.push(Span::styled(marker, marker_style));
-                push_highlighted_spans(&mut spans, &subscription.name, name_style, &needles);
+                push_highlighted_spans(&mut spans, &subscription.name, name_style, &name_needles);
                 spans.push(Span::styled("  ", muted));
-                push_highlighted_spans(&mut spans, &subscription.id, muted, &needles);
+                push_highlighted_spans(&mut spans, &subscription.id, muted, &exact_needles);
                 if show_tenant_column {
                     let tenant_id = subscription.tenant_id.trim();
                     if !tenant_id.is_empty() {
@@ -1025,7 +1062,7 @@ fn render_list(frame: &mut Frame, app: &mut App, area: Rect) {
                             .find(|t| t.id.eq_ignore_ascii_case(tenant_id))
                             .map_or_else(|| tenant_id.to_owned(), Tenant::label);
                         spans.push(Span::styled(" · ", muted));
-                        push_highlighted_spans(&mut spans, &tenant_label, muted, &needles);
+                        spans.push(Span::styled(tenant_label, muted));
                     }
                 }
                 ListItem::new(Line::from(spans))
@@ -1078,28 +1115,33 @@ fn render_list(frame: &mut Frame, app: &mut App, area: Rect) {
     }
 }
 
-fn highlight_needles(query: &str) -> Vec<String> {
+fn highlight_exact_needles(query: &str) -> Vec<String> {
+    let trimmed = query.trim();
+    if trimmed.is_empty() {
+        Vec::new()
+    } else {
+        vec![trimmed.to_lowercase()]
+    }
+}
+
+fn highlight_name_needles(query: &str) -> Vec<String> {
     let trimmed = query.trim();
     if trimmed.is_empty() {
         return Vec::new();
     }
     let lower = trimmed.to_lowercase();
-    let parts: Vec<&str> = lower
-        .split(|c: char| !c.is_alphanumeric())
-        .filter(|part| !part.is_empty())
-        .collect();
-    if parts.len() > 1 {
-        let mut needles = Vec::with_capacity(parts.len() + 1);
-        needles.push(lower.clone());
-        for part in parts {
-            if !needles.iter().any(|existing| existing == part) {
-                needles.push(part.to_owned());
-            }
-        }
-        needles
-    } else {
-        vec![lower]
+    let fragments = name_fragments(&lower);
+    if fragments.is_empty() {
+        return vec![lower];
     }
+    let mut needles = Vec::with_capacity(fragments.len() + 1);
+    needles.push(lower.clone());
+    for fragment in fragments {
+        if !needles.iter().any(|existing| existing == fragment) {
+            needles.push(fragment.to_owned());
+        }
+    }
+    needles
 }
 
 fn push_highlighted_spans<'a>(
@@ -1134,35 +1176,6 @@ fn push_highlighted_spans<'a>(
 }
 
 fn match_byte_ranges(text: &str, needles: &[String]) -> Vec<(usize, usize)> {
-    if text.is_ascii() && needles.iter().all(|n| n.is_ascii()) {
-        if let Some(first) = needles.first()
-            && needles.len() > 1
-            && let Some(pos) = find_ascii_case_insensitive(text.as_bytes(), first.as_bytes(), 0)
-        {
-            return vec![(pos, pos + first.len())];
-        }
-        let active_needles = if needles.len() > 1 {
-            &needles[1..]
-        } else {
-            needles
-        };
-        let mut ranges = Vec::new();
-        let bytes = text.as_bytes();
-        for needle in active_needles {
-            let nb = needle.as_bytes();
-            if nb.is_empty() {
-                continue;
-            }
-            let mut from = 0;
-            while let Some(pos) = find_ascii_case_insensitive(bytes, nb, from) {
-                ranges.push((pos, pos + nb.len()));
-                from = pos + nb.len();
-            }
-        }
-        return merge_ranges(ranges);
-    }
-
-    // Unicode fallback mapping char indices back to UTF-8 byte offsets.
     let mut lower = String::with_capacity(text.len());
     let mut lower_to_orig = Vec::with_capacity(text.len() + 1);
     for (byte_idx, ch) in text.char_indices() {
@@ -1178,7 +1191,6 @@ fn match_byte_ranges(text: &str, needles: &[String]) -> Vec<(usize, usize)> {
 
     let map_range = |l_start: usize, l_end: usize| -> Option<(usize, usize)> {
         let orig_start = *lower_to_orig.get(l_start)?;
-        // Walk to end of original char covering (l_end - 1)
         let last_orig_char_start = *lower_to_orig.get(l_end.checked_sub(1)?)?;
         let orig_end = last_orig_char_start
             + text[last_orig_char_start..]
@@ -1216,24 +1228,6 @@ fn match_byte_ranges(text: &str, needles: &[String]) -> Vec<(usize, usize)> {
         }
     }
     merge_ranges(ranges)
-}
-
-fn find_ascii_case_insensitive(haystack: &[u8], needle: &[u8], from: usize) -> Option<usize> {
-    if needle.is_empty() || haystack.len() < from + needle.len() {
-        return None;
-    }
-    let limit = haystack.len() - needle.len();
-    let first_lower = needle[0].to_ascii_lowercase();
-    let first_upper = needle[0].to_ascii_uppercase();
-    for pos in from..=limit {
-        let b = haystack[pos];
-        if (b == first_lower || b == first_upper)
-            && haystack[pos..pos + needle.len()].eq_ignore_ascii_case(needle)
-        {
-            return Some(pos);
-        }
-    }
-    None
 }
 
 fn merge_ranges(mut ranges: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
@@ -2081,7 +2075,12 @@ mod tests {
         sender.send(LoadedAccounts::Tenants(descriptions)).unwrap();
         app.receive_accounts(&receiver);
         assert_eq!(app.filtered, vec![1, 2]);
+        // Because the user interacted (`Ctrl+T` twice) while on cached `tenant-a`,
+        // replacing with live `tenant-b` clears selection rather than jumping to row 0!
+        assert!(app.selected().is_none());
+        app.next();
         assert_eq!(app.selected().unwrap().id, "b");
+
         let mut terminal = Terminal::new(TestBackend::new(160, 10)).unwrap();
         let frame = terminal.draw(|frame| render(frame, &mut app)).unwrap();
         let rendered: String = frame
@@ -2096,6 +2095,33 @@ mod tests {
         assert!(!rendered.contains("Alpha"));
         app.append_query("Alpha");
         assert!(app.selected().is_none());
+
+        // Conversely, on an untouched startup cached snapshot whose active tenant changed,
+        // replacing with the live snapshot highlights row 0 of the live tenant.
+        let mut untouched = App::new(false);
+        let (tx2, rx2) = std::sync::mpsc::channel();
+        tx2.send(LoadedAccounts::Cached(
+            serde_json::from_str(
+                r#"[{"id":"a","name":"Alpha","tenantId":"tenant-a","isDefault":true},
+                    {"id":"b","name":"Beta","tenantId":"tenant-b"}]"#,
+            )
+            .unwrap(),
+            vec![],
+        ))
+        .unwrap();
+        untouched.receive_accounts(&rx2);
+        assert_eq!(untouched.selected().unwrap().id, "a");
+        tx2.send(LoadedAccounts::Subscriptions(
+            serde_json::from_str::<Vec<Subscription>>(
+                r#"[{"id":"a","name":"Alpha","tenantId":"tenant-a"},
+                    {"id":"b","name":"Beta","tenantId":"tenant-b","isDefault":true}]"#,
+            )
+            .unwrap()
+            .into(),
+        ))
+        .unwrap();
+        untouched.receive_accounts(&rx2);
+        assert_eq!(untouched.selected().unwrap().id, "b");
     }
 
     #[test]
@@ -2435,9 +2461,35 @@ mod tests {
             .collect();
         assert_eq!(highlighted_chars, "HRProd");
 
+        // Multi-fragment queries highlight fragments in subscription names, NOT in GUIDs or tenant labels.
+        let mut multi_app = App::new(false);
+        multi_app.load_state = LoadState::Idle;
+        multi_app.scope_active = false;
+        multi_app.descriptions =
+            serde_json::from_str(r#"[{"tenantId":"tenant-a","displayName":"Alpha Org"}]"#).unwrap();
+        multi_app.replace_subscriptions(
+            serde_json::from_str::<Vec<Subscription>>(
+                r#"[{"id":"aaaa-1111","name":"Payments Alpha","tenantId":"tenant-a","isDefault":true}]"#,
+            )
+            .unwrap()
+            .into(),
+        );
+        multi_app.append_query("alpha payments");
+        let frame = terminal
+            .draw(|frame| render(frame, &mut multi_app))
+            .unwrap();
+        let row_cells = &frame.buffer.content()[320..400];
+        let highlighted_chars: String = row_cells
+            .iter()
+            .filter(|cell| cell.modifier.contains(ratatui::style::Modifier::UNDERLINED))
+            .map(|cell| cell.symbol())
+            .collect();
+        // Only "Payments" and "Alpha" in the subscription name — none from "aaaa-1111" or "Alpha Org"!
+        assert_eq!(highlighted_chars, "PaymentsAlpha");
+
         // Non-ASCII case mapping (including multi-byte lowercasing like `İ` -> `i\u{307}`)
         // preserves UTF-8 char boundaries without panicking.
-        let unicode_needles = super::highlight_needles("straße équipe");
+        let unicode_needles = super::highlight_name_needles("straße équipe");
         assert_eq!(
             super::match_byte_ranges("Équipe Straße Nord", &unicode_needles),
             vec![
@@ -2445,7 +2497,7 @@ mod tests {
                 ("Équipe ".len(), "Équipe Straße".len())
             ]
         );
-        let dotted_i_needles = super::highlight_needles("İSTANBUL");
+        let dotted_i_needles = super::highlight_name_needles("İSTANBUL");
         assert_eq!(
             super::match_byte_ranges("İSTANBUL Core", &dotted_i_needles),
             vec![(0, "İSTANBUL".len())]

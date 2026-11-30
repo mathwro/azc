@@ -65,6 +65,12 @@ impl Tenant {
         }
     }
 }
+pub fn active_subscription_id(subscriptions: &[Subscription]) -> Option<&str> {
+    subscriptions
+        .iter()
+        .find(|subscription| subscription.is_default)
+        .map(|subscription| subscription.id.as_str())
+}
 
 pub fn tenants_from_subscriptions(
     subscriptions: &[Subscription],

@@ -483,8 +483,7 @@ fn fill_name_fragments<'q, 'b>(
     }
 }
 
-#[cfg(test)]
-fn name_fragments(query: &str) -> Vec<&str> {
+pub(crate) fn name_fragments(query: &str) -> Vec<&str> {
     let mut fragments = query.split_whitespace();
     let Some(first) = fragments.next() else {
         return Vec::new();
