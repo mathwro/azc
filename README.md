@@ -6,18 +6,20 @@
 azc                  # open the interactive subscription picker
 azc hr               # switch to the unique best match for "hr"
 azc human resources  # queries may contain multiple unquoted words
+azc -                # switch back to the previous subscription
+azc --current        # print the active subscription and tenant
 azc tenant           # open the interactive tenant picker
 azc tenant 0000      # switch to the unique best tenant-ID match
 azc --refresh        # refresh subscriptions from Azure, then open the picker
 azc --refresh hr     # refresh, then switch by query
-azc update           # update to the latest GitHub version
 azc --version        # print version and reproducible build metadata
 ```
 
 ## Why azc
 
 - The TUI shows the active tenant in its title and footer.
-- `Ctrl+T` toggles between the subscription list and a tenant list.
+- `Ctrl+T` toggles between the subscription list and a tenant list; `Ctrl+A` toggles between the scoped tenant and all tenants at once.
+- `azc -` toggles between your last two subscriptions, and `azc -c` / `--current` prints the active context on one line.
 - The tenant picker groups enabled subscriptions by tenant and marks the active tenant.
 - In the full picker, selecting a tenant opens its subscriptions; selecting a subscription changes Azure CLI context.
 - The TUI is in search mode from its first frame—just start typing.
@@ -32,7 +34,7 @@ azc --version        # print version and reproducible build metadata
 - [Azure CLI](https://learn.microsoft.com/cli/azure/install-azure-cli) installed and available on `PATH`
 - An authenticated Azure CLI session created with `az login`
 - Windows PowerShell/Windows Terminal, a Linux terminal, or a macOS terminal
-- Rust 1.88 or newer, including Cargo, only when building from source or using `azc update` (not needed for Scoop or Homebrew installs)
+- Rust 1.88 or newer, including Cargo, only when building from source (not needed for Scoop or Homebrew installs)
 
 ## Install
 
@@ -95,19 +97,13 @@ Print the installed version and embedded build provenance without network access
 azc --version
 ```
 
-Update to the latest version from the repository's default branch:
+Update `azc` with the package manager used to install it:
 
 ```sh
-azc update
+brew upgrade mathwro/tools/azc                      # Homebrew (macOS and Linux)
+scoop update azc                                    # Scoop (Windows)
+cargo install --git https://github.com/mathwro/azc --locked --force  # Cargo
 ```
-
-The update command runs:
-
-```sh
-cargo install --git https://github.com/mathwro/azc --locked --force
-```
-
-It therefore requires Cargo, network access to GitHub, and permission to write to Cargo's binary directory. On Windows, `azc` starts Cargo and exits so that Cargo can replace the running executable; keep the terminal open until Cargo finishes. If `azc` was installed via Homebrew, Scoop, or a prebuilt release archive, `azc update` refuses to run Cargo and prints the matching `brew upgrade mathwro/tools/azc`, `scoop update azc`, or GitHub Releases instruction instead of creating a duplicate binary in `~/.cargo/bin`.
 
 ## Interactive picker
 
@@ -115,31 +111,34 @@ Run `azc` without a query to show subscriptions only from the active Azure CLI t
 
 | Key | Action |
 | --- | --- |
-| Type or paste | Filter the active list |
+| Type or paste | Filter the active list (matched spans are highlighted) |
 | `Up` / `Down`, `Alt+j` / `Alt+k` | Move the selection |
 | `Ctrl+P` / `Ctrl+N` | Move the selection |
+| `PageUp` / `PageDown` | Move the selection by one visible page |
+| `Home` / `End` | Jump to the first / last match |
 | `Ctrl+T` | Toggle between subscriptions and tenants (full picker only) |
+| `Ctrl+A` | Toggle between the scoped tenant and all tenants (subscription full picker only) |
 | `Ctrl+R` | Refresh subscriptions from Azure (full picker only) |
 | `Ctrl+B` | Leave a shortlist for the full picker, clearing search and retaining the highlighted context |
-| `Home` / `End` | Jump to the first / last match |
 | `Enter` | Open a tenant's subscriptions in the full picker; switch to a subscription or shortlisted tenant |
 | `Backspace` | Remove the last query character |
+| `Ctrl+W` / `Alt+Backspace` | Remove the previous word |
 | `Ctrl+U` | Clear the query |
 | `Esc` / `Ctrl+C` | Cancel without changing context |
 
 The subscription list marks the current subscription with a green dot. Tenant mode groups enabled subscriptions by tenant, marks the current tenant, and shows its subscription count. Each tenant uses `Display name (domain)` with the tenant ID on a muted second line. Missing, blank, or GUID-only display names fall back to the domain, then the tenant ID when no friendly metadata is available.
 
-In the full picker, press `Enter` on a tenant to open only that tenant's subscriptions, with a fresh search field. This does not change Azure CLI context or exit the picker—even when the tenant has only one subscription. Choose a subscription and press `Enter` again to switch by its ID, restore the terminal, and print the selected context. `Ctrl+T` returns to the tenant list; toggling again preserves the subscription scope. Ordinary startup defaults to the active Azure CLI tenant. Direct-query recovery, including `Ctrl+B` from a shortlist, keeps choices across tenants until you explicitly open a tenant. `Esc` and `Ctrl+C` cancel from either list without switching.
+In the full picker, press `Enter` on a tenant to open only that tenant's subscriptions, with a fresh search field. This does not change Azure CLI context or exit the picker—even when the tenant has only one subscription. Choose a subscription and press `Enter` again to switch by its ID, restore the terminal, and print the selected context. `Ctrl+T` returns to the tenant list; toggling again preserves the subscription scope. Ordinary startup defaults to the active Azure CLI tenant; press `Ctrl+A` in the subscription list to search across all tenants (showing each subscription's tenant inline), and press `Ctrl+A` again to return to the scoped or active tenant. Direct-query recovery, including `Ctrl+B` from a shortlist, keeps choices across tenants until you explicitly open a tenant or press `Ctrl+A`. `Esc` and `Ctrl+C` cancel from either list without switching.
 
 When opened without a query, the subscription and tenant pickers first show the last successful subscription list if it is no more than seven days old, marked **cached · updating…**. Azure CLI then reloads subscriptions in the background, followed by tenant names. On a first run, subscriptions become searchable without waiting for tenant metadata. Pickers opened from a direct query instead reuse that query's account data without another startup listing or reading a snapshot.
 
-Updates preserve your search text and highlighted subscription ID, or highlighted tenant ID in tenant mode. After opening a tenant, searches and background refreshes remain restricted to that tenant's subscriptions. If the selected subscription disappears or no longer matches, the selection clears: navigate or edit the search before pressing Enter. You can select a cached subscription before updating finishes; Azure CLI handles the switch by ID. If Azure CLI rejects that context as missing or requests authentication, `azc` offers sign-in before retrying that same ID, never a replacement. If background listing fails, cached results remain available with an error indicator.
+Updates preserve your search text and highlighted subscription ID, or highlighted tenant ID in tenant mode. After opening a tenant, searches and background refreshes remain restricted to that tenant's subscriptions. If the selected subscription disappears or no longer matches, the selection clears (except an untouched startup cached selection, which moves to the first live row): navigate or edit the search before pressing Enter. You can select a cached subscription before updating finishes; Azure CLI handles the switch by ID. If Azure CLI rejects that context as missing or requests authentication, `azc` offers sign-in before retrying that same ID, never a replacement. If background listing fails, cached results remain available with an error indicator.
 
 Press `Ctrl+R` in either picker to request a server refresh, just like `--refresh`. The current list stays usable while subscriptions and tenant names reload, and the successful results update the cache. If startup loading is still running, one refresh is queued behind it and superseded startup results are ignored. Further `Ctrl+R` presses are ignored until that refresh finishes. A failed refresh keeps the existing list and shows the error; press `Ctrl+R` again to retry. Refreshing itself never changes Azure context.
 
 Azure CLI writes its previous active subscription back when a refresh finishes, so pressing Enter on a subscription before the refreshed list arrives does not switch yet: the footer shows **Waiting for Azure refresh to switch to …**. Once the list arrives, `azc` switches to that same subscription ID if it is still listed and matches your search; otherwise the selection clears and the picker stays open. If the refresh fails, the switch proceeds by ID and Azure CLI validates it. `Esc` and `Ctrl+C` still cancel without changes, and any other key drops the pending switch. Loading tenant names after the list never delays switching.
 
-The snapshot contains subscription IDs, names, tenant IDs, last-seen active markers, and tenant labels—not credentials or tokens. It is stored as `azc-picker-cache.json` inside `AZURE_CONFIG_DIR`, or `~/.azure` by default, and is scoped to the Azure CLI executable override. Missing, expired, incompatible, or corrupt snapshots are ignored; an unwritable cache does not prevent normal loading. Delete that file to reset the picker cache.
+The snapshot contains subscription IDs, names, tenant IDs, last-seen active markers, the previous active subscription ID (for `azc -`), and tenant labels—not credentials or tokens. It is stored as `azc-picker-cache.json` inside `AZURE_CONFIG_DIR`, or `~/.azure` by default, and is scoped to the Azure CLI executable override. Missing, expired, incompatible, or corrupt snapshots are ignored; an unwritable cache does not prevent normal loading. Delete that file to reset the picker cache.
 
 `azc --refresh` and `azc tenant --refresh` bypass cached results and explicitly refresh subscriptions from Azure. Direct queries (`azc <query>` and `azc tenant <query>`) always use Azure CLI output, never the picker snapshot. A recent snapshot can still be stale after signing in as another user or changing context elsewhere; use `--refresh` when you need to start from refreshed account data.
 
@@ -171,7 +170,24 @@ If a direct query matches nothing, the full picker opens with the query ready to
 
 When stdin or stdout is not a terminal, ambiguity and no-match cases instead exit nonzero with a diagnostic and no picker. Unique matches continue to switch directly in scripts.
 
-`update`, `version`, and `tenant` are command names; search for subscriptions with those exact names using `azc -- update`, `azc -- version`, or `azc -- tenant`.
+`version` and `tenant` are command names, and `-` switches to the previous subscription; search for subscriptions with those exact names using `azc -- version`, `azc -- tenant`, or `azc -- -`.
+
+### Previous subscription and current context
+
+Switch back to the subscription that was active before the last `azc` switch:
+
+```sh
+azc -
+azc --refresh -
+```
+
+Print the active subscription and resolved tenant on one line without opening the picker:
+
+```sh
+azc --current
+azc -c
+azc --current --refresh
+```
 
 ## Azure CLI behavior
 
@@ -179,7 +195,7 @@ When stdin or stdout is not a terminal, ambiguity and no-match cases instead exi
 
 ```text
 az account list --output json --only-show-errors [--refresh]
-az rest --method get --url "https://management.azure.com/tenants?api-version=2022-12-01" --query "value[].{tenantId:tenantId,displayName:displayName,defaultDomain:defaultDomain}" --output json
+az rest --method get --url "/tenants?api-version=2022-12-01" --query "value[].{tenantId:tenantId,displayName:displayName,defaultDomain:defaultDomain}" --output json
 az account list --all --query "[].{tenantId:tenantId,displayName:tenantDisplayName,defaultDomain:tenantDefaultDomain}" --output json
 az account set --subscription <id> --only-show-errors
 az login [--tenant <tenant-id>] --output none
@@ -262,7 +278,6 @@ src/
 ├── matcher.rs   Shared ranking and unique-match selection
 ├── model.rs     Azure subscription and tenant models
 ├── tui.rs       Background loading, input handling, and rendering
-├── updater.rs   Cargo-based updates and update error reporting
 └── version.rs   Embedded release version and build provenance
 ```
 

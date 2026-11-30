@@ -28,6 +28,13 @@ impl AzureCli {
         }
     }
 
+    #[cfg(all(test, unix))]
+    pub(crate) fn with_executable(executable: impl Into<OsString>) -> Self {
+        Self {
+            executable: executable.into(),
+        }
+    }
+
     pub(crate) fn executable(&self) -> &std::ffi::OsStr {
         &self.executable
     }
@@ -50,7 +57,7 @@ impl AzureCli {
             "--method",
             "get",
             "--url",
-            "https://management.azure.com/tenants?api-version=2022-12-01",
+            "/tenants?api-version=2022-12-01",
             "--query",
             "value[].{tenantId:tenantId,displayName:displayName,defaultDomain:defaultDomain}",
             "--output",
@@ -405,7 +412,7 @@ impl Error for AzureError {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::{AzureCli, AzureError, parse_json};
     use crate::model::{Subscription, TenantDescription};
 
@@ -893,9 +900,10 @@ mod tests {
         );
     }
 
-    // Do not fork another fake while its script is open for writing.
+    // Serialize script creation across Unix tests so a concurrent `fork` cannot
+    // inherit a writable file descriptor to a newly created test script (`ETXTBSY`).
     #[cfg(unix)]
-    static SCRIPT_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    pub(crate) static SCRIPT_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     #[cfg(unix)]
     mod reauthentication {
@@ -1125,7 +1133,7 @@ esac
 directory=${0%/*}
 [ "$AZURE_CORE_NO_COLOR" = true ] && [ "$PYTHONIOENCODING" = utf-8 ] || exit 4
 case "$*" in
-  'rest --method get --url https://management.azure.com/tenants?api-version=2022-12-01 --query value[].{tenantId:tenantId,displayName:displayName,defaultDomain:defaultDomain} --output json')
+  'rest --method get --url /tenants?api-version=2022-12-01 --query value[].{tenantId:tenantId,displayName:displayName,defaultDomain:defaultDomain} --output json')
     attempts=0
     while [ ! -f "$directory/local-finished" ]; do
       attempts=$((attempts + 1))

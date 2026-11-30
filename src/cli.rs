@@ -9,11 +9,16 @@ pub enum Command {
         query: String,
         refresh: bool,
     },
+    Previous {
+        refresh: bool,
+    },
+    Current {
+        refresh: bool,
+    },
     Tenant {
         query: Option<String>,
         refresh: bool,
     },
-    Update,
     Help,
     Version,
 }
@@ -29,28 +34,64 @@ pub fn parse(arguments: impl IntoIterator<Item = OsString>) -> Result<Command, C
         .collect::<Result<Vec<_>, _>>()?;
 
     match arguments.as_slice() {
-        [argument] if argument == "update" => return Ok(Command::Update),
-        [argument] if argument == "version" => return Ok(Command::Version),
+        [command, rest @ ..] if command == "version" => {
+            if rest.is_empty() {
+                return Ok(Command::Version);
+            }
+            if rest
+                .iter()
+                .all(|arg| matches!(arg.as_str(), "-h" | "--help"))
+            {
+                return Ok(Command::Help);
+            }
+            return Err(CliError(
+                "'azc version' takes no arguments; use 'azc -- version ...' to search subscriptions"
+                    .to_owned(),
+            ));
+        }
         [command, ..] if command == "tenant" => {
-            return parse_query(arguments.into_iter().skip(1), |query, refresh| {
-                Command::Tenant { query, refresh }
+            return parse_query(arguments.into_iter().skip(1), false, |parsed, refresh| {
+                let query = match parsed {
+                    ParsedQuery::Interactive => None,
+                    ParsedQuery::Switch(query) => Some(query),
+                    ParsedQuery::Previous | ParsedQuery::Current(_) => {
+                        unreachable!("top-level shortcuts are disabled in tenant mode")
+                    }
+                };
+                Ok(Command::Tenant { query, refresh })
             });
         }
         _ => {}
     }
 
-    parse_query(arguments, |query, refresh| match query {
-        Some(query) => Command::Switch { query, refresh },
-        None => Command::Interactive { refresh },
+    parse_query(arguments, true, |parsed, refresh| match parsed {
+        ParsedQuery::Current(Some(_)) => Err(CliError(
+            "'--current' cannot be combined with a query; run 'azc --help' for usage".to_owned(),
+        )),
+        ParsedQuery::Current(None) => Ok(Command::Current { refresh }),
+        ParsedQuery::Previous => Ok(Command::Previous { refresh }),
+        ParsedQuery::Switch(query) => Ok(Command::Switch { query, refresh }),
+        ParsedQuery::Interactive => Ok(Command::Interactive { refresh }),
     })
+}
+
+#[derive(Debug, Eq, PartialEq)]
+enum ParsedQuery {
+    Interactive,
+    Switch(String),
+    Previous,
+    Current(Option<String>),
 }
 
 /// Parses the options and query words shared by the top-level command and `tenant`.
 fn parse_query(
     arguments: impl IntoIterator<Item = String>,
-    command: impl FnOnce(Option<String>, bool) -> Command,
+    top_level: bool,
+    command: impl FnOnce(ParsedQuery, bool) -> Result<Command, CliError>,
 ) -> Result<Command, CliError> {
     let mut refresh = false;
+    let mut current = false;
+    let mut dash_tokens = 0usize;
     let mut positional_only = false;
     let mut query_parts = Vec::new();
 
@@ -65,6 +106,11 @@ fn parse_query(
             "-h" | "--help" => return Ok(Command::Help),
             "-V" | "--version" => return Ok(Command::Version),
             "-r" | "--refresh" => refresh = true,
+            "-c" | "--current" if top_level => current = true,
+            "-" if top_level => {
+                dash_tokens += 1;
+                query_parts.push(argument);
+            }
             value if value.starts_with('-') => {
                 return Err(CliError(format!(
                     "unknown option '{value}'; run 'azc --help' for usage"
@@ -74,8 +120,19 @@ fn parse_query(
         }
     }
 
-    let query = (!query_parts.is_empty()).then(|| query_parts.join(" "));
-    Ok(command(query, refresh))
+    if current {
+        let query = (!query_parts.is_empty()).then(|| query_parts.join(" "));
+        return command(ParsedQuery::Current(query), refresh);
+    }
+    if dash_tokens == 1 && query_parts.len() == 1 {
+        return command(ParsedQuery::Previous, refresh);
+    }
+    let parsed = if query_parts.is_empty() {
+        ParsedQuery::Interactive
+    } else {
+        ParsedQuery::Switch(query_parts.join(" "))
+    };
+    command(parsed, refresh)
 }
 
 pub fn help() -> &'static str {
@@ -83,17 +140,20 @@ pub fn help() -> &'static str {
 
 USAGE:
     azc [OPTIONS] [QUERY...]
+    azc - [--refresh]
     azc tenant [OPTIONS] [QUERY...]
 
 COMMANDS:
     azc                 Open the searchable subscription list
     azc <query>         Switch to the unique best subscription match
+    azc -               Switch back to the previous subscription
+    azc -c, --current   Print the active subscription and tenant
     azc tenant          Open the tenant picker
     azc tenant <query>  Switch to the unique best tenant match
-    azc update          Reinstall the latest Cargo build from GitHub
     azc version         Print the installed version
 
 OPTIONS:
+    -c, --current       Print the active subscription and tenant
     -r, --refresh       Refresh from Azure; bypass cached picker results
     -h, --help          Print help
     -V, --version       Print version
@@ -104,13 +164,18 @@ INTERACTIVE KEYS:
     Up/Down             Move selection
     Alt+j/k             Move selection (Vim)
     Ctrl+P/N            Move selection (Emacs)
+    PageUp/PageDown     Move selection by one visible page
+    Home/End            Jump to first/last match
     Ctrl+T              Switch between subscriptions and tenants (full picker)
+    Ctrl+A              Toggle current/drilled-down tenant vs. all tenants
+                        (subscription full picker)
     Ctrl+R              Refresh from Azure in the background (full picker);
                         Enter waits for the refreshed list, then switches
     Ctrl+B              Leave a shortlist for the full picker; clear search
-    Home/End            Jump to first/last match
     Enter               Open tenant's subscriptions / switch to subscription
     Esc, Ctrl+C         Cancel
+    Backspace           Delete previous character
+    Ctrl+W, Alt+Bksp    Delete previous word
     Ctrl+U              Clear search
 
 MATCHING AND RECOVERY:
@@ -120,12 +185,14 @@ MATCHING AND RECOVERY:
     no match opens the full picker with the query ready to edit. Otherwise,
     return an error without prompting. Handoffs reuse loaded account data.
     Shortlists support search, navigation, Enter, cancellation, and Ctrl+B;
-    Ctrl+T/R are disabled until Ctrl+B opens the full list. Ctrl+B clears the
-    query and retains the highlighted context. Esc / Ctrl+C always cancel.
+    Ctrl+T/A/R are disabled until Ctrl+B opens the full list. Ctrl+B clears
+    the query and retains the highlighted context. Esc / Ctrl+C always cancel.
     A tenant shortlist switches via its current/first subscription on Enter.
 
 TENANT PICKER:
     Without a query, subscriptions default to the active Azure CLI tenant.
+    Press Ctrl+A in the subscription picker to search across all tenants at
+    once, or press it again to return to the scoped/current tenant.
     Show display name (domain), or domain when the name is missing or a GUID.
     Tenant IDs appear on a second line. In the full picker, Enter opens that
     tenant's subscriptions; only subscription Enter changes context.
@@ -208,9 +275,30 @@ mod tests {
     }
 
     #[test]
-    fn recognizes_update_version_and_tenant_commands() {
-        assert_eq!(parse(args(&["update"])).unwrap(), Command::Update);
+    fn treats_update_as_ordinary_subscription_query() {
+        assert_eq!(
+            parse(args(&["update"])).unwrap(),
+            Command::Switch {
+                query: "update".to_owned(),
+                refresh: false,
+            }
+        );
+        assert_eq!(
+            parse(args(&["update", "prod"])).unwrap(),
+            Command::Switch {
+                query: "update prod".to_owned(),
+                refresh: false,
+            }
+        );
+    }
+
+    #[test]
+    fn recognizes_version_and_tenant_commands_and_rejects_extra_version_args() {
         assert_eq!(parse(args(&["version"])).unwrap(), Command::Version);
+        assert_eq!(parse(args(&["version", "--help"])).unwrap(), Command::Help);
+        assert_eq!(parse(args(&["version", "-h"])).unwrap(), Command::Help);
+        assert!(parse(args(&["version", "extra"])).is_err());
+        assert!(parse(args(&["version", "--wat"])).is_err());
         assert_eq!(
             parse(args(&["tenant"])).unwrap(),
             Command::Tenant {
@@ -228,14 +316,53 @@ mod tests {
     }
 
     #[test]
-    fn separator_allows_reserved_words_as_queries() {
+    fn recognizes_previous_subscription_shortcut_unless_escaped() {
         assert_eq!(
-            parse(args(&["--", "update"])).unwrap(),
+            parse(args(&["-"])).unwrap(),
+            Command::Previous { refresh: false }
+        );
+        assert_eq!(
+            parse(args(&["--refresh", "-"])).unwrap(),
+            Command::Previous { refresh: true }
+        );
+        assert_eq!(
+            parse(args(&["-", "-r"])).unwrap(),
+            Command::Previous { refresh: true }
+        );
+        assert_eq!(
+            parse(args(&["--", "-"])).unwrap(),
             Command::Switch {
-                query: "update".to_owned(),
+                query: "-".to_owned(),
                 refresh: false,
             }
         );
+        assert_eq!(
+            parse(args(&["-", "prod"])).unwrap(),
+            Command::Switch {
+                query: "- prod".to_owned(),
+                refresh: false,
+            }
+        );
+        assert!(parse(args(&["tenant", "-"])).is_err());
+    }
+
+    #[test]
+    fn recognizes_current_flag_and_rejects_conflicting_queries() {
+        assert_eq!(
+            parse(args(&["-c"])).unwrap(),
+            Command::Current { refresh: false }
+        );
+        assert_eq!(
+            parse(args(&["--current", "--refresh"])).unwrap(),
+            Command::Current { refresh: true }
+        );
+        assert!(parse(args(&["--current", "hr"])).is_err());
+        assert!(parse(args(&["--current", "-"])).is_err());
+        assert!(parse(args(&["tenant", "--current"])).is_err());
+    }
+
+    #[test]
+    fn separator_allows_reserved_words_as_queries() {
         assert_eq!(
             parse(args(&["--", "version"])).unwrap(),
             Command::Switch {
@@ -244,9 +371,9 @@ mod tests {
             }
         );
         assert_eq!(
-            parse(args(&["tenant", "--", "update"])).unwrap(),
-            Command::Tenant {
-                query: Some("update".to_owned()),
+            parse(args(&["--", "tenant"])).unwrap(),
+            Command::Switch {
+                query: "tenant".to_owned(),
                 refresh: false,
             }
         );

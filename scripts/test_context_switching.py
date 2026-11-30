@@ -184,6 +184,13 @@ class ContextSwitching(unittest.TestCase):
     def test_ordinary_picker_cannot_select_another_tenants_subscription(self):
         self.session([], b'payments production\r\x03', marker=b'dev-id')
 
+    def test_ctrl_a_exposes_all_tenants_in_ordinary_picker(self):
+        self.session([], b'\x01payments production\r', 'prod-id', b'dev-id')
+
+    def test_ctrl_a_preserves_drilled_down_tenant_scope(self):
+        # Drill into Company Beta via Ctrl+T, toggle Ctrl+A twice (all -> back to Beta), Enter switches prod-id.
+        self.session([], b'\x14company beta\r\x01\x01\r', 'prod-id', b'Company Alpha')
+
     def test_subscription_shortlist_keeps_cross_tenant_choices(self):
         self.session(['payments'], b'\x1b[B\r', 'prod-id')
 
@@ -244,6 +251,59 @@ class ContextSwitching(unittest.TestCase):
         result = subprocess.run([str(BINARY), 'payments', 'production'], env=self.env,
                                 capture_output=True, timeout=10)
         self.assertEqual(result.returncode, 0, result.stderr)
+        self.assert_calls('prod-id')
+
+    def test_current_and_previous_subscription_commands(self):
+        # Fresh directory before any switch: `azc -` fails fast without spawning Azure CLI at all!
+        no_prev = subprocess.run([str(BINARY), '-'], env=self.env,
+                                 capture_output=True, text=True, timeout=10)
+        self.assertNotEqual(no_prev.returncode, 0)
+        self.assertIn('azc: no previous subscription recorded yet', no_prev.stderr)
+        self.assertFalse(self.log.exists())
+
+        for flag in ['--current', '-c']:
+            current = subprocess.run([str(BINARY), flag], env=self.env,
+                                     capture_output=True, text=True, timeout=10)
+            self.assertEqual(current.returncode, 0, current.stderr)
+            self.assertEqual(
+                current.stdout.strip(),
+                'Finance (finance-id) in tenant Company Alpha (tenant-a)',
+            )
+            self.log.unlink()
+
+        # Interactive switch from finance-id (tenant-a) -> prod-id (tenant-b via Ctrl+A)
+        # updates both `previousSubscription` and cached `isDefault` so the next interactive
+        # launch immediately opens scoped to Company Beta on its initial cached frame!
+        self.session([], b'\x01payments production\r', 'prod-id', b'Company Alpha')
+        self.log.unlink()
+
+        updated_rows = [
+            dict(row, isDefault=(row['id'] == 'prod-id'))
+            for row in ROWS
+        ]
+        env_after = dict(self.env, ACCOUNTS=json.dumps(updated_rows))
+
+        # Opening the picker with tenant metadata blocked proves the cached frame already
+        # opens on Company Beta (`prod-id`), not stale Company Alpha (`finance-id`).
+        orig_env = self.env
+        try:
+            self.env = env_after
+            self.session([], b'\x1b', marker=b'Payments Production  prod-id', block=True)
+        finally:
+            self.env = orig_env
+        self.log.unlink(missing_ok=True)
+
+        # `azc -` switches back to finance-id and flips `previousSubscription` to prod-id.
+        back = subprocess.run([str(BINARY), '-'], env=env_after,
+                              capture_output=True, text=True, timeout=10)
+        self.assertEqual(back.returncode, 0, back.stderr)
+        self.assert_calls('finance-id')
+        self.log.unlink()
+
+        # Running `azc -` again toggles back to prod-id.
+        back_again = subprocess.run([str(BINARY), '-'], env=self.env,
+                                    capture_output=True, text=True, timeout=10)
+        self.assertEqual(back_again.returncode, 0, back_again.stderr)
         self.assert_calls('prod-id')
 
     def test_redirecting_either_stream_disables_picker_recovery(self):
