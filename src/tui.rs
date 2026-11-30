@@ -283,7 +283,7 @@ struct App {
     load_error: Option<String>,
     tenant_mode: bool,
     tenant_scope: Option<String>,
-    scope_to_current_tenant: bool,
+    scope_active: bool,
     shortlist: Option<Vec<usize>>,
     viewport_rows: usize,
 }
@@ -312,7 +312,7 @@ impl App {
             load_error: None,
             tenant_mode,
             tenant_scope: None,
-            scope_to_current_tenant: true,
+            scope_active: true,
             shortlist: None,
             viewport_rows: 10,
         }
@@ -326,7 +326,7 @@ impl App {
         shortlist: Option<Vec<usize>>,
     ) -> Self {
         let mut app = Self::new(tenant_mode);
-        app.scope_to_current_tenant = false;
+        app.scope_active = false;
         app.load_state = if descriptions.is_none() {
             LoadState::LoadingTenants { refreshing: false }
         } else {
@@ -387,8 +387,9 @@ impl App {
                 }
                 Ok(LoadedAccounts::Subscriptions(subscriptions)) => {
                     let refreshing = self.is_refreshing();
-                    self.replace_subscriptions(subscriptions);
+                    let was_cached = self.cached;
                     self.cached = false;
+                    self.replace_subscriptions_from_source(subscriptions, was_cached);
                     self.load_state = LoadState::LoadingTenants { refreshing };
                     changed = true;
                     let switch = self.take_pending_switch();
@@ -441,6 +442,14 @@ impl App {
     }
 
     fn replace_subscriptions(&mut self, subscriptions: Arc<Vec<Subscription>>) {
+        self.replace_subscriptions_from_source(subscriptions, false);
+    }
+
+    fn replace_subscriptions_from_source(
+        &mut self,
+        subscriptions: Arc<Vec<Subscription>>,
+        replacing_cached_snapshot: bool,
+    ) {
         let selected_index = self.selected_index();
         let previous = std::mem::replace(&mut self.subscriptions, subscriptions);
         let selected_id = selected_index
@@ -459,17 +468,25 @@ impl App {
         self.refresh_filter();
         if self.has_accounts {
             let selected = if self.tenant_mode {
-                selected_tenant_id.and_then(|id| {
-                    self.filtered
-                        .iter()
-                        .position(|&index| self.tenants[index].id.eq_ignore_ascii_case(id))
-                })
+                selected_tenant_id
+                    .and_then(|id| {
+                        self.filtered
+                            .iter()
+                            .position(|&index| self.tenants[index].id.eq_ignore_ascii_case(id))
+                    })
+                    .or_else(|| {
+                        (replacing_cached_snapshot && !self.filtered.is_empty()).then_some(0)
+                    })
             } else {
-                selected_id.and_then(|id| {
-                    self.filtered
-                        .iter()
-                        .position(|&index| self.subscriptions[index].id == id)
-                })
+                selected_id
+                    .and_then(|id| {
+                        self.filtered
+                            .iter()
+                            .position(|&index| self.subscriptions[index].id == id)
+                    })
+                    .or_else(|| {
+                        (replacing_cached_snapshot && !self.filtered.is_empty()).then_some(0)
+                    })
             };
             self.list_state.select(selected);
         }
@@ -572,6 +589,7 @@ impl App {
             KeyCode::Enter if self.selected().is_some() => {
                 if self.tenant_mode && self.shortlist.is_none() {
                     self.tenant_scope = Some(self.selected()?.tenant_id.trim().to_owned());
+                    self.scope_active = true;
                     self.tenant_mode = false;
                     self.query.clear();
                     self.refresh_filter();
@@ -630,10 +648,10 @@ impl App {
     }
 
     fn scoped_tenant_id(&self) -> Option<&str> {
+        if !self.scope_active {
+            return None;
+        }
         self.tenant_scope.as_deref().or_else(|| {
-            if !self.scope_to_current_tenant {
-                return None;
-            }
             self.tenants
                 .iter()
                 .find(|tenant| tenant.is_current)
@@ -759,12 +777,7 @@ impl App {
 
     fn toggle_all_tenants(&mut self) {
         let selected_id = self.selected().map(|sub| sub.id.clone());
-        if self.scoped_tenant_id().is_some() {
-            self.tenant_scope = None;
-            self.scope_to_current_tenant = false;
-        } else {
-            self.scope_to_current_tenant = true;
-        }
+        self.scope_active = !self.scope_active;
         self.refresh_filter();
         if let Some(id) = selected_id {
             self.list_state.select(
@@ -1270,12 +1283,19 @@ fn render_footer(frame: &mut Frame, app: &App, area: Rect) {
     let current_tenant = current_tenant_label(app);
     let scope_hint = if !app.tenant_mode && app.tenants.len() > 1 {
         if app.scoped_tenant_id().is_some() {
-            " · Ctrl+A all tenants"
+            " · Ctrl+A all tenants".to_owned()
+        } else if let Some(scoped_id) = app.tenant_scope.as_deref() {
+            let label = app
+                .tenants
+                .iter()
+                .find(|tenant| tenant.id.eq_ignore_ascii_case(scoped_id))
+                .map_or_else(|| scoped_id.to_owned(), Tenant::label);
+            format!(" · Ctrl+A {label}")
         } else {
-            " · Ctrl+A current tenant"
+            " · Ctrl+A current tenant".to_owned()
         }
     } else {
-        ""
+        String::new()
     };
     let status = if app.selected().is_some() {
         format!(
@@ -2060,8 +2080,6 @@ mod tests {
         sender.send(LoadedAccounts::Tenants(descriptions)).unwrap();
         app.receive_accounts(&receiver);
         assert_eq!(app.filtered, vec![1, 2]);
-        assert!(app.selected().is_none());
-        app.next();
         assert_eq!(app.selected().unwrap().id, "b");
         let mut terminal = Terminal::new(TestBackend::new(160, 10)).unwrap();
         let frame = terminal.draw(|frame| render(frame, &mut app)).unwrap();
@@ -2330,13 +2348,27 @@ mod tests {
         assert_eq!(app.filtered, vec![0]);
         assert_eq!(app.selected().unwrap().id, "a");
 
-        // After drilling into tenant-b via Ctrl+T + Enter, Ctrl+A also switches to all tenants.
+        // After drilling into tenant-b via Ctrl+T + Enter, Ctrl+A toggles to all tenants,
+        // and pressing Ctrl+A again returns to tenant-b rather than reverting to tenant-a!
         app.handle_key(KeyEvent::new(KeyCode::Char('t'), KeyModifiers::CONTROL));
         app.append_query("Tenant B");
         app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
         assert_eq!(app.filtered, vec![1, 2]);
+        assert_eq!(app.selected().unwrap().id, "b");
         app.handle_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL));
         assert_eq!(app.filtered, vec![0, 1, 2]);
+        assert_eq!(app.selected().unwrap().id, "b");
+        let frame = terminal.draw(|frame| render(frame, &mut app)).unwrap();
+        let rendered: String = frame
+            .buffer
+            .content()
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect();
+        assert!(rendered.contains("Ctrl+A Tenant B"));
+        app.handle_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL));
+        assert_eq!(app.filtered, vec![1, 2]);
+        assert_eq!(app.selected().unwrap().id, "b");
     }
 
     #[test]

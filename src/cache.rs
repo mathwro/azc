@@ -94,11 +94,28 @@ impl Cache {
         )
     }
 
-    pub fn save_previous_subscription(&self, subscription_id: &str) -> io::Result<()> {
-        if subscription_id.trim().is_empty() {
+    pub fn record_switch(
+        &self,
+        active_subscription_id: &str,
+        previous_subscription_id: Option<&str>,
+    ) -> io::Result<()> {
+        let mut existing = self.read_raw();
+        if let Some(snapshot) = existing.as_mut() {
+            for subscription in &mut snapshot.subscriptions {
+                subscription.is_default = subscription.id == active_subscription_id;
+            }
+        }
+        let next_previous = previous_subscription_id
+            .filter(|id| !id.trim().is_empty())
+            .or_else(|| {
+                existing
+                    .as_ref()
+                    .and_then(|snapshot| snapshot.previous_subscription.as_deref())
+                    .filter(|id| !id.trim().is_empty())
+            });
+        if existing.is_none() && next_previous.is_none() {
             return Ok(());
         }
-        let existing = self.read_raw();
         let (saved_at, subscriptions, descriptions) = match existing.as_ref() {
             Some(snapshot) => (
                 snapshot.saved_at,
@@ -107,7 +124,7 @@ impl Cache {
             ),
             None => (0, &[][..], &[][..]),
         };
-        self.write_record(saved_at, subscriptions, descriptions, Some(subscription_id))
+        self.write_record(saved_at, subscriptions, descriptions, next_previous)
     }
 
     fn write_record(
@@ -348,18 +365,24 @@ mod tests {
         let cache = Cache::new(directory.0.clone(), OsStr::new("az"));
         assert_eq!(cache.previous_subscription(), None);
 
-        cache.save_previous_subscription("alpha").unwrap();
+        cache.record_switch("beta", Some("alpha")).unwrap();
         assert_eq!(cache.previous_subscription().as_deref(), Some("alpha"));
 
         // Saving picker snapshots preserves previous_subscription.
         cache.save(&subscriptions(), &descriptions()).unwrap();
         assert_eq!(cache.previous_subscription().as_deref(), Some("alpha"));
-        assert_eq!(cache.load().unwrap().subscriptions[0].id, "alpha");
+        assert!(cache.load().unwrap().subscriptions[0].is_default);
 
-        // Updating previous_subscription preserves existing picker snapshot.
-        cache.save_previous_subscription("beta").unwrap();
+        // Recording a switch updates both previous_subscription and the cached is_default marker.
+        cache.record_switch("beta", Some("alpha")).unwrap();
+        assert_eq!(cache.previous_subscription().as_deref(), Some("alpha"));
+        let updated_snapshot = cache.load().unwrap();
+        assert!(!updated_snapshot.subscriptions[0].is_default);
+        assert!(updated_snapshot.subscriptions[1].is_default);
+
+        cache.record_switch("alpha", Some("beta")).unwrap();
         assert_eq!(cache.previous_subscription().as_deref(), Some("beta"));
-        assert_eq!(cache.load().unwrap().subscriptions[1].id, "beta");
+        assert!(cache.load().unwrap().subscriptions[0].is_default);
 
         // Expired snapshot still retains previous_subscription, while source mismatch isolates it.
         let path = directory.0.join("azc-picker-cache.json");

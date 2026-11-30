@@ -187,6 +187,10 @@ class ContextSwitching(unittest.TestCase):
     def test_ctrl_a_exposes_all_tenants_in_ordinary_picker(self):
         self.session([], b'\x01payments production\r', 'prod-id', b'dev-id')
 
+    def test_ctrl_a_preserves_drilled_down_tenant_scope(self):
+        # Drill into Company Beta via Ctrl+T, toggle Ctrl+A twice (all -> back to Beta), Enter switches prod-id.
+        self.session([], b'\x14company beta\r\x01\x01\r', 'prod-id', b'Company Alpha')
+
     def test_subscription_shortlist_keeps_cross_tenant_choices(self):
         self.session(['payments'], b'\x1b[B\r', 'prod-id')
 

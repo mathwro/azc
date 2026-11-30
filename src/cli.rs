@@ -186,7 +186,7 @@ MATCHING AND RECOVERY:
 TENANT PICKER:
     Without a query, subscriptions default to the active Azure CLI tenant.
     Press Ctrl+A in the subscription picker to search across all tenants at
-    once, or press it again to return to the current tenant.
+    once, or press it again to return to the scoped/current tenant.
     Show display name (domain), or domain when the name is missing or a GUID.
     Tenant IDs appear on a second line. In the full picker, Enter opens that
     tenant's subscriptions; only subscription Enter changes context.

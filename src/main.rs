@@ -128,12 +128,11 @@ fn run() -> Result<(), Box<dyn Error>> {
     if let Some(subscription) = selected
         && switch_subscription(&azure, &subscription, confirm_reauthentication)?
     {
-        if let Some(previous_id) = previous_active_id
-            .as_deref()
-            .filter(|&prev| prev != subscription.id)
-            && let Some(cache) = Cache::for_azure(azure.executable())
-        {
-            let _ = cache.save_previous_subscription(previous_id);
+        if let Some(cache) = Cache::for_azure(azure.executable()) {
+            let previous_id = previous_active_id
+                .as_deref()
+                .filter(|&prev| prev != subscription.id);
+            let _ = cache.record_switch(&subscription.id, previous_id);
         }
         println!("{}", switched_message(&subscription, tenant_mode));
     }
