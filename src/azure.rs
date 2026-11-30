@@ -28,7 +28,7 @@ impl AzureCli {
         }
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(crate) fn with_executable(executable: impl Into<OsString>) -> Self {
         Self {
             executable: executable.into(),
