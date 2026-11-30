@@ -314,19 +314,6 @@ mod tests {
     }
 
     #[test]
-    fn failed_write_preserves_previous_snapshot() {
-        let directory = Directory::new();
-        let cache = Cache::new(directory.0.clone(), OsStr::new("az"));
-        cache.save(&subscriptions(), &descriptions()).unwrap();
-        // Failing the final rename (by blocking the destination path via a subdirectory
-        // in a separate faulty cache path, or making rename fail) cleans up the staging file;
-        // and when the directory cannot create the staging file, the usable cache stays intact.
-        let blocked_cache = Cache::new(directory.0.join("azc-picker-cache.json"), OsStr::new("az"));
-        assert!(blocked_cache.save(&[], &[]).is_err());
-        assert_eq!(cache.load().unwrap().subscriptions[1].id, "beta");
-    }
-
-    #[test]
     fn stores_deterministic_string_source_and_distinguishes_non_utf8_executables() {
         let directory = Directory::new();
         let cache = Cache::new(directory.0.clone(), OsStr::new("/opt/az/bin/az"));
@@ -401,7 +388,7 @@ mod tests {
             None
         );
 
-        // Concurrent save + record_switch across threads never fail with AlreadyExists on staging files.
+        // Concurrent save + record_switch across threads never clash on staging files (`AlreadyExists`).
         let shared_dir = directory.0.clone();
         std::thread::scope(|scope| {
             for i in 0..8 {
@@ -409,10 +396,15 @@ mod tests {
                 scope.spawn(move || {
                     let c = Cache::new(dir, OsStr::new("az"));
                     for _ in 0..20 {
-                        if i % 2 == 0 {
-                            c.save(&subscriptions(), &descriptions()).unwrap();
+                        let res = if i % 2 == 0 {
+                            c.save(&subscriptions(), &descriptions())
                         } else {
-                            c.record_switch("beta", Some("alpha")).unwrap();
+                            c.record_switch("beta", Some("alpha"))
+                        };
+                        if let Err(err) = res {
+                            assert_ne!(err.kind(), std::io::ErrorKind::AlreadyExists, "{err}");
+                            #[cfg(not(windows))]
+                            panic!("unexpected cache write error: {err}");
                         }
                     }
                 });

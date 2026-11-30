@@ -515,6 +515,7 @@ impl App {
     fn handle_key(&mut self, key: KeyEvent) -> Option<Action> {
         // Any key other than Enter abandons a deferred switch.
         self.pending_switch = None;
+        self.user_interacted = true;
         // Windows reports AltGr as Ctrl+Alt with the produced character, and
         // that cannot be told apart from a literal Ctrl+Alt chord, so keep it
         // searchable rather than treating it as an Alt or Ctrl shortcut.
@@ -524,7 +525,6 @@ impl App {
                 .contains(KeyModifiers::CONTROL | KeyModifiers::ALT)
             && !character.is_control()
         {
-            self.user_interacted = true;
             self.query.push(character);
             self.refresh_filter();
             return None;
@@ -532,17 +532,14 @@ impl App {
         if key.modifiers.contains(KeyModifiers::ALT) {
             match key.code {
                 KeyCode::Char('j') => {
-                    self.user_interacted = true;
                     self.next();
                     return None;
                 }
                 KeyCode::Char('k') => {
-                    self.user_interacted = true;
                     self.previous();
                     return None;
                 }
                 KeyCode::Backspace => {
-                    self.user_interacted = true;
                     self.delete_word();
                     return None;
                 }
@@ -559,19 +556,16 @@ impl App {
                     Some(Action::Refresh)
                 }
                 KeyCode::Char('t') if self.shortlist.is_none() => {
-                    self.user_interacted = true;
                     self.tenant_mode = !self.tenant_mode;
                     self.query.clear();
                     self.refresh_filter();
                     None
                 }
                 KeyCode::Char('a') if self.shortlist.is_none() && !self.tenant_mode => {
-                    self.user_interacted = true;
                     self.toggle_all_tenants();
                     None
                 }
                 KeyCode::Char('b') if self.shortlist.is_some() => {
-                    self.user_interacted = true;
                     let selected = self
                         .list_state
                         .selected()
@@ -590,23 +584,19 @@ impl App {
                     None
                 }
                 KeyCode::Char('u') => {
-                    self.user_interacted = true;
                     self.query.clear();
                     self.refresh_filter();
                     None
                 }
                 KeyCode::Char('w') => {
-                    self.user_interacted = true;
                     self.delete_word();
                     None
                 }
                 KeyCode::Char('n') => {
-                    self.user_interacted = true;
                     self.next();
                     None
                 }
                 KeyCode::Char('p') => {
-                    self.user_interacted = true;
                     self.previous();
                     None
                 }
@@ -618,7 +608,6 @@ impl App {
             KeyCode::Esc => Some(Action::Cancel),
             KeyCode::Enter if self.selected().is_some() => {
                 if self.tenant_mode && self.shortlist.is_none() {
-                    self.user_interacted = true;
                     self.tenant_scope = Some(self.selected()?.tenant_id.trim().to_owned());
                     self.scope_active = true;
                     self.tenant_mode = false;
@@ -634,43 +623,35 @@ impl App {
                 }
             }
             KeyCode::Up => {
-                self.user_interacted = true;
                 self.previous();
                 None
             }
             KeyCode::Down => {
-                self.user_interacted = true;
                 self.next();
                 None
             }
             KeyCode::PageUp => {
-                self.user_interacted = true;
                 self.page_up();
                 None
             }
             KeyCode::PageDown => {
-                self.user_interacted = true;
                 self.page_down();
                 None
             }
             KeyCode::Home => {
-                self.user_interacted = true;
                 self.select_first();
                 None
             }
             KeyCode::End => {
-                self.user_interacted = true;
                 self.select_last();
                 None
             }
             KeyCode::Backspace => {
-                self.user_interacted = true;
                 self.query.pop();
                 self.refresh_filter();
                 None
             }
             KeyCode::Char(character) if !key.modifiers.contains(KeyModifiers::ALT) => {
-                self.user_interacted = true;
                 self.query.push(character);
                 self.refresh_filter();
                 None

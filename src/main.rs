@@ -59,7 +59,7 @@ fn run() -> Result<(), Box<dyn Error>> {
             let previous_id = require_previous_subscription_id(previous_id.as_deref())?;
             let subscriptions = azure.list_subscriptions(refresh)?;
             let previous_active = active_subscription_id(&subscriptions).map(str::to_owned);
-            let target = resolve_previous_subscription(Some(previous_id), &subscriptions)?.clone();
+            let target = resolve_previous_subscription(previous_id, &subscriptions)?.clone();
             (Some(target), previous_active, false)
         }
         Command::Interactive { refresh } => {
@@ -190,10 +190,9 @@ fn require_previous_subscription_id(previous_id: Option<&str>) -> Result<&str, B
 }
 
 fn resolve_previous_subscription<'a>(
-    previous_id: Option<&str>,
+    previous_id: &str,
     subscriptions: &'a [Subscription],
 ) -> Result<&'a Subscription, Box<dyn Error>> {
-    let previous_id = require_previous_subscription_id(previous_id)?;
     subscriptions
         .iter()
         .find(|subscription| subscription.id.eq_ignore_ascii_case(previous_id))
@@ -209,9 +208,7 @@ fn current_context_message(
     subscriptions: &[Subscription],
     descriptions: &[TenantDescription],
 ) -> Result<String, Box<dyn Error>> {
-    let Some(current) = active_subscription_id(subscriptions)
-        .and_then(|id| subscriptions.iter().find(|sub| sub.id == id))
-    else {
+    let Some(current) = subscriptions.iter().find(|sub| sub.is_default) else {
         return Err("no active Azure CLI subscription found; run 'az login' or 'azc'".into());
     };
     let tenant_id = current.tenant_id.trim();
@@ -385,15 +382,19 @@ mod tests {
                 is_default: false,
             },
         ];
-        assert!(super::resolve_previous_subscription(None, &subscriptions).is_err());
-        assert!(super::resolve_previous_subscription(Some("missing"), &subscriptions).is_err());
+        assert!(super::require_previous_subscription_id(None).is_err());
+        assert!(super::require_previous_subscription_id(Some("   ")).is_err());
         assert_eq!(
-            super::resolve_previous_subscription(Some("BETA-ID"), &subscriptions)
+            super::require_previous_subscription_id(Some(" beta-id ")).unwrap(),
+            "beta-id"
+        );
+        assert!(super::resolve_previous_subscription("missing", &subscriptions).is_err());
+        assert_eq!(
+            super::resolve_previous_subscription("BETA-ID", &subscriptions)
                 .unwrap()
                 .name,
             "Beta"
         );
-        assert!(super::resolve_previous_subscription(Some("   "), &subscriptions).is_err());
         assert_eq!(
             super::active_subscription_id(&subscriptions),
             Some("alpha-id")

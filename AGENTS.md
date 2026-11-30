@@ -15,7 +15,7 @@
 - Context changes use the selected subscription ID, not its display name.
 - Azure CLI is executed directly with `std::process::Command`; keep query and subscription data out of shell command strings.
 - Ordinary listing uses Azure CLI's local account data. `--refresh` bypasses picker snapshots; it and interactive `Ctrl+R` explicitly request a server refresh. Only interactive mode may show a recent last-run snapshot while reloading; direct queries always use Azure CLI output.
-- Background picker updates preserve query and switch target by subscription ID. Clear selection when that target disappears or no longer matches; cached rows may be selected, but Azure CLI remains authoritative for switching.
+- Background picker updates preserve query and switch target by subscription ID. Clear selection when that target disappears or no longer matches, except an untouched startup cached selection, which moves to the first live row; cached rows may be selected, but Azure CLI remains authoritative for switching.
 - Keep picker loads on one background thread. `Ctrl+R` queues one refresh behind startup loading, ignores superseded startup results, and coalesces further presses until completion.
 - `azc version` (and `-V` / `--version`) reports `CARGO_PKG_VERSION` and build provenance; `azc -` switches back to the previous subscription recorded by `azc`; `azc -c` / `--current` prints the active subscription and tenant. `azc -- version`, `azc -- tenant`, and `azc -- -` preserve those tokens as direct queries. Updates are handled externally via package managers (`brew`, `scoop`, `cargo install --git`).
 - Windows PowerShell, Linux, and macOS are first-class. Keep platform-specific process and terminal behavior isolated and compile-checkable.
