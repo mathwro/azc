@@ -354,9 +354,21 @@ mod tests {
             "Payments (sub-id) in tenant Contoso (contoso.example) (tenant-a)"
         );
         assert_eq!(
-            super::current_context_message(&[subscription], &[]).unwrap(),
+            super::current_context_message(&[subscription.clone()], &[]).unwrap(),
             "Payments (sub-id) in tenant tenant-a"
         );
+
+        let mut no_tenant = subscription.clone();
+        no_tenant.tenant_id = "   ".to_owned();
+        assert_eq!(
+            super::current_context_message(&[no_tenant], &descriptions).unwrap(),
+            "Payments (sub-id)"
+        );
+
+        let mut inactive = subscription;
+        inactive.is_default = false;
+        let err = super::current_context_message(&[inactive], &descriptions).unwrap_err();
+        assert!(err.to_string().contains("no active Azure CLI subscription"));
     }
 
     #[test]
@@ -378,11 +390,12 @@ mod tests {
         assert!(super::resolve_previous_subscription(None, &subscriptions).is_err());
         assert!(super::resolve_previous_subscription(Some("missing"), &subscriptions).is_err());
         assert_eq!(
-            super::resolve_previous_subscription(Some("beta-id"), &subscriptions)
+            super::resolve_previous_subscription(Some("BETA-ID"), &subscriptions)
                 .unwrap()
                 .name,
             "Beta"
         );
+        assert!(super::resolve_previous_subscription(Some("   "), &subscriptions).is_err());
         assert_eq!(
             super::previous_id_to_record(&subscriptions, "beta-id"),
             Some("alpha-id")
@@ -405,17 +418,24 @@ mod tests {
             hint::black_box,
             os::unix::fs::PermissionsExt,
             path::PathBuf,
-            sync::atomic::{AtomicU64, Ordering},
+            sync::{
+                MutexGuard,
+                atomic::{AtomicU64, Ordering},
+            },
             time::Instant,
         };
 
         struct FakeAzure {
             directory: PathBuf,
             azure: AzureCli,
+            _guard: MutexGuard<'static, ()>,
         }
 
         impl FakeAzure {
             fn new(script_body: &str) -> Self {
+                let guard = crate::azure::tests::SCRIPT_LOCK
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner());
                 static NEXT: AtomicU64 = AtomicU64::new(0);
                 let directory = env::temp_dir().join(format!(
                     "azc-main-tenant-query-test-{}-{}",
@@ -429,6 +449,7 @@ mod tests {
                 Self {
                     directory,
                     azure: AzureCli::with_executable(script_path),
+                    _guard: guard,
                 }
             }
 

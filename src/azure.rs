@@ -412,7 +412,7 @@ impl Error for AzureError {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::{AzureCli, AzureError, parse_json};
     use crate::model::{Subscription, TenantDescription};
 
@@ -900,9 +900,10 @@ mod tests {
         );
     }
 
-    // Do not fork another fake while its script is open for writing.
+    // Serialize script creation across Unix tests so a concurrent `fork` cannot
+    // inherit a writable file descriptor to a newly created test script (`ETXTBSY`).
     #[cfg(unix)]
-    static SCRIPT_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    pub(crate) static SCRIPT_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     #[cfg(unix)]
     mod reauthentication {

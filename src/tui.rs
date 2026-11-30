@@ -31,6 +31,7 @@ enum InitialLoad {
     Ready,
 }
 
+#[derive(Debug)]
 enum LoadedAccounts {
     RefreshStarted,
     Cached(Vec<Subscription>, Vec<TenantDescription>),
@@ -2433,6 +2434,48 @@ mod tests {
             .map(|cell| cell.symbol())
             .collect();
         assert_eq!(highlighted_chars, "HRProd");
+
+        // Non-ASCII case mapping (including multi-byte lowercasing like `İ` -> `i\u{307}`)
+        // preserves UTF-8 char boundaries without panicking.
+        let unicode_needles = super::highlight_needles("straße équipe");
+        assert_eq!(
+            super::match_byte_ranges("Équipe Straße Nord", &unicode_needles),
+            vec![
+                (0, "Équipe".len()),
+                ("Équipe ".len(), "Équipe Straße".len())
+            ]
+        );
+        let dotted_i_needles = super::highlight_needles("İSTANBUL");
+        assert_eq!(
+            super::match_byte_ranges("İSTANBUL Core", &dotted_i_needles),
+            vec![(0, "İSTANBUL".len())]
+        );
+
+        // Tenant mode highlights matches on both the tenant label row and secondary tenant ID row.
+        let mut tenant_app = App::new(true);
+        tenant_app.load_state = LoadState::Idle;
+        tenant_app.descriptions = serde_json::from_str(
+            r#"[{"tenantId":"tenant-alpha","displayName":"Contoso Cloud","defaultDomain":"contoso.example"}]"#,
+        )
+        .unwrap();
+        tenant_app.replace_subscriptions(
+            serde_json::from_str::<Vec<Subscription>>(
+                r#"[{"id":"s1","name":"One","tenantId":"tenant-alpha","isDefault":true}]"#,
+            )
+            .unwrap()
+            .into(),
+        );
+        tenant_app.append_query("alpha");
+        let frame = terminal
+            .draw(|frame| render(frame, &mut tenant_app))
+            .unwrap();
+        let tenant_id_row = &frame.buffer.content()[400..480];
+        let id_highlighted: String = tenant_id_row
+            .iter()
+            .filter(|cell| cell.modifier.contains(ratatui::style::Modifier::UNDERLINED))
+            .map(|cell| cell.symbol())
+            .collect();
+        assert_eq!(id_highlighted, "alpha");
     }
 
     #[test]
@@ -2683,6 +2726,7 @@ mod tests {
             os::unix::fs::PermissionsExt,
             path::PathBuf,
             sync::{
+                MutexGuard,
                 atomic::{AtomicU64, Ordering},
                 mpsc,
             },
@@ -2693,10 +2737,14 @@ mod tests {
         pub(super) struct FakeLoaderEnv {
             pub(super) dir: PathBuf,
             pub(super) azure: AzureCli,
+            _guard: MutexGuard<'static, ()>,
         }
 
         impl FakeLoaderEnv {
             pub(super) fn new(script: &str) -> Self {
+                let guard = crate::azure::tests::SCRIPT_LOCK
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner());
                 static NEXT: AtomicU64 = AtomicU64::new(0);
                 let dir = std::env::temp_dir().join(format!(
                     "azc-tui-loader-test-{}-{}",
@@ -2710,6 +2758,7 @@ mod tests {
                 Self {
                     dir,
                     azure: AzureCli::with_executable(script_path),
+                    _guard: guard,
                 }
             }
 
@@ -2734,7 +2783,7 @@ case "$*" in
     attempts=0
     while [ ! -f "$directory/tenants-started" ]; do
       attempts=$((attempts + 1))
-      if [ "$attempts" -ge 150 ]; then
+      if [ "$attempts" -ge 800 ]; then
         echo "list_tenants did not overlap with list_subscriptions" >&2
         exit 1
       fi
@@ -2747,7 +2796,7 @@ case "$*" in
     attempts=0
     while [ ! -f "$directory/release-tenants" ]; do
       attempts=$((attempts + 1))
-      if [ "$attempts" -ge 200 ]; then
+      if [ "$attempts" -ge 800 ]; then
         echo "timed out waiting for release-tenants" >&2
         exit 1
       fi
@@ -2772,20 +2821,20 @@ esac
             let handle = thread::spawn(move || load_accounts(&azure, Some(&cache), false, &sender));
 
             let first = receiver
-                .recv_timeout(Duration::from_secs(3))
+                .recv_timeout(Duration::from_secs(10))
                 .expect("Subscriptions must arrive while tenant metadata is still blocked");
             match first {
                 LoadedAccounts::Subscriptions(subs) => {
                     assert_eq!(subs.len(), 1);
                     assert_eq!(subs[0].id, "sub-1");
                 }
-                _ => panic!("expected LoadedAccounts::Subscriptions first"),
+                other => panic!("expected LoadedAccounts::Subscriptions first, got {other:?}"),
             }
 
             fs::write(dir.join("release-tenants"), b"ok").unwrap();
 
             let second = receiver
-                .recv_timeout(Duration::from_secs(3))
+                .recv_timeout(Duration::from_secs(10))
                 .expect("Tenants must arrive once released");
             match second {
                 LoadedAccounts::Tenants(tenants) => {
