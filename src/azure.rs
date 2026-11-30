@@ -28,6 +28,13 @@ impl AzureCli {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn with_executable(executable: impl Into<OsString>) -> Self {
+        Self {
+            executable: executable.into(),
+        }
+    }
+
     pub(crate) fn executable(&self) -> &std::ffi::OsStr {
         &self.executable
     }
@@ -50,7 +57,7 @@ impl AzureCli {
             "--method",
             "get",
             "--url",
-            "https://management.azure.com/tenants?api-version=2022-12-01",
+            "/tenants?api-version=2022-12-01",
             "--query",
             "value[].{tenantId:tenantId,displayName:displayName,defaultDomain:defaultDomain}",
             "--output",
@@ -1125,7 +1132,7 @@ esac
 directory=${0%/*}
 [ "$AZURE_CORE_NO_COLOR" = true ] && [ "$PYTHONIOENCODING" = utf-8 ] || exit 4
 case "$*" in
-  'rest --method get --url https://management.azure.com/tenants?api-version=2022-12-01 --query value[].{tenantId:tenantId,displayName:displayName,defaultDomain:defaultDomain} --output json')
+  'rest --method get --url /tenants?api-version=2022-12-01 --query value[].{tenantId:tenantId,displayName:displayName,defaultDomain:defaultDomain} --output json')
     attempts=0
     while [ ! -f "$directory/local-finished" ]; do
       attempts=$((attempts + 1))

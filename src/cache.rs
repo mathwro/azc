@@ -24,10 +24,15 @@ pub struct Cache {
 #[serde(rename_all = "camelCase")]
 pub struct Snapshot {
     version: u32,
+    #[serde(default)]
     saved_at: u64,
     source: String,
+    #[serde(default)]
     pub subscriptions: Vec<Subscription>,
+    #[serde(default)]
     pub descriptions: Vec<TenantDescription>,
+    #[serde(default)]
+    previous_subscription: Option<String>,
 }
 
 impl Cache {
@@ -42,26 +47,75 @@ impl Cache {
         Some(Self::new(directory, executable))
     }
 
-    fn new(directory: PathBuf, executable: &OsStr) -> Self {
+    pub(crate) fn new(directory: PathBuf, executable: &OsStr) -> Self {
         Self {
             directory,
             source: encode_source(executable),
         }
     }
 
-    pub fn load(&self) -> Option<Snapshot> {
+    fn read_raw(&self) -> Option<Snapshot> {
         let file = fs::File::open(self.directory.join("azc-picker-cache.json")).ok()?;
         let snapshot: Snapshot = serde_json::from_reader(BufReader::new(file)).ok()?;
+        (snapshot.version == VERSION && snapshot.source == self.source).then_some(snapshot)
+    }
+
+    pub fn load(&self) -> Option<Snapshot> {
+        let snapshot = self.read_raw()?;
+        if snapshot.saved_at == 0 {
+            return None;
+        }
         let now = SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_secs();
         let age = now.checked_sub(snapshot.saved_at)?;
-        (snapshot.version == VERSION && snapshot.source == self.source && age <= MAX_AGE)
-            .then_some(snapshot)
+        (age <= MAX_AGE).then_some(snapshot)
+    }
+
+    pub fn previous_subscription(&self) -> Option<String> {
+        self.read_raw()?
+            .previous_subscription
+            .filter(|id| !id.trim().is_empty())
     }
 
     pub fn save(
         &self,
         subscriptions: &[Subscription],
         descriptions: &[TenantDescription],
+    ) -> io::Result<()> {
+        let saved_at = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_err(io::Error::other)?
+            .as_secs();
+        let previous_subscription = self.previous_subscription();
+        self.write_record(
+            saved_at,
+            subscriptions,
+            descriptions,
+            previous_subscription.as_deref(),
+        )
+    }
+
+    pub fn save_previous_subscription(&self, subscription_id: &str) -> io::Result<()> {
+        if subscription_id.trim().is_empty() {
+            return Ok(());
+        }
+        let existing = self.read_raw();
+        let (saved_at, subscriptions, descriptions) = match existing.as_ref() {
+            Some(snapshot) => (
+                snapshot.saved_at,
+                snapshot.subscriptions.as_slice(),
+                snapshot.descriptions.as_slice(),
+            ),
+            None => (0, &[][..], &[][..]),
+        };
+        self.write_record(saved_at, subscriptions, descriptions, Some(subscription_id))
+    }
+
+    fn write_record(
+        &self,
+        saved_at: u64,
+        subscriptions: &[Subscription],
+        descriptions: &[TenantDescription],
+        previous_subscription: Option<&str>,
     ) -> io::Result<()> {
         #[derive(Serialize)]
         #[serde(rename_all = "camelCase")]
@@ -71,17 +125,16 @@ impl Cache {
             source: &'a str,
             subscriptions: &'a [Subscription],
             descriptions: &'a [TenantDescription],
+            #[serde(skip_serializing_if = "Option::is_none")]
+            previous_subscription: Option<&'a str>,
         }
-        let saved_at = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_err(io::Error::other)?
-            .as_secs();
         let record = Record {
             version: VERSION,
             saved_at,
             source: &self.source,
             subscriptions,
             descriptions,
+            previous_subscription,
         };
         fs::create_dir_all(&self.directory)?;
         let temporary = self
@@ -287,5 +340,41 @@ mod tests {
             let second = Cache::new(directory.0.clone(), OsStr::from_bytes(&[b'a', b'z', 0xff]));
             assert!(second.load().is_none());
         }
+    }
+
+    #[test]
+    fn records_previous_subscription_across_cache_updates_and_isolation() {
+        let directory = Directory::new();
+        let cache = Cache::new(directory.0.clone(), OsStr::new("az"));
+        assert_eq!(cache.previous_subscription(), None);
+
+        cache.save_previous_subscription("alpha").unwrap();
+        assert_eq!(cache.previous_subscription().as_deref(), Some("alpha"));
+
+        // Saving picker snapshots preserves previous_subscription.
+        cache.save(&subscriptions(), &descriptions()).unwrap();
+        assert_eq!(cache.previous_subscription().as_deref(), Some("alpha"));
+        assert_eq!(cache.load().unwrap().subscriptions[0].id, "alpha");
+
+        // Updating previous_subscription preserves existing picker snapshot.
+        cache.save_previous_subscription("beta").unwrap();
+        assert_eq!(cache.previous_subscription().as_deref(), Some("beta"));
+        assert_eq!(cache.load().unwrap().subscriptions[1].id, "beta");
+
+        // Expired snapshot still retains previous_subscription, while source mismatch isolates it.
+        let path = directory.0.join("azc-picker-cache.json");
+        let mut raw: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        raw["savedAt"] = (now - 30 * 24 * 60 * 60).into();
+        fs::write(&path, serde_json::to_vec(&raw).unwrap()).unwrap();
+        assert!(cache.load().is_none());
+        assert_eq!(cache.previous_subscription().as_deref(), Some("beta"));
+        assert_eq!(
+            Cache::new(directory.0.clone(), OsStr::new("different-az")).previous_subscription(),
+            None
+        );
     }
 }

@@ -4,7 +4,6 @@ mod cli;
 mod matcher;
 mod model;
 mod tui;
-mod updater;
 mod version;
 
 use std::{
@@ -16,6 +15,7 @@ use std::{
 };
 
 use azure::{AzureCli, AzureError};
+use cache::Cache;
 use cli::Command;
 use matcher::{MatchError, unique_match, unique_tenant_match};
 use model::{Subscription, TenantDescription, tenants_from_subscriptions};
@@ -34,7 +34,7 @@ fn run() -> Result<(), Box<dyn Error>> {
     let command = cli::parse(env::args_os().skip(1))?;
 
     let azure;
-    let (selected, tenant_mode) = match command {
+    let (selected, previous_active_id, tenant_mode) = match command {
         Command::Help => {
             print!("{}", cli::help());
             return Ok(());
@@ -43,56 +43,98 @@ fn run() -> Result<(), Box<dyn Error>> {
             println!("{}", version::Version);
             return Ok(());
         }
-        Command::Update => {
-            match updater::update()? {
-                #[cfg(not(target_os = "windows"))]
-                updater::UpdateOutcome::Completed => println!("azc updated successfully"),
-                #[cfg(target_os = "windows")]
-                updater::UpdateOutcome::Started => {
-                    println!("Cargo update started; keep this terminal open until it finishes")
-                }
-            }
+        Command::Current { refresh } => {
+            azure = AzureCli::from_env();
+            let (subscriptions, descriptions) = load_tenant_query_accounts(&azure, refresh)?;
+            println!(
+                "{}",
+                current_context_message(&subscriptions, &descriptions)?
+            );
             return Ok(());
+        }
+        Command::Previous { refresh } => {
+            azure = AzureCli::from_env();
+            let previous_id = Cache::for_azure(azure.executable())
+                .and_then(|cache| cache.previous_subscription());
+            let subscriptions = azure.list_subscriptions(refresh)?;
+            let previous_active = active_subscription_id(&subscriptions);
+            let target =
+                resolve_previous_subscription(previous_id.as_deref(), &subscriptions)?.clone();
+            (Some(target), previous_active, false)
         }
         Command::Interactive { refresh } => {
             azure = AzureCli::from_env();
-            (tui::choose_subscription(azure.clone(), refresh)?, false)
+            let choice = tui::choose_subscription(azure.clone(), refresh)?;
+            (
+                choice.as_ref().map(|c| c.selected.clone()),
+                choice.and_then(|c| c.previous_active_id),
+                false,
+            )
         }
         Command::Switch { query, refresh } => {
             azure = AzureCli::from_env();
             let subscriptions = azure.list_subscriptions(refresh)?;
-            let selected = match unique_match(&query, &subscriptions) {
-                Ok(subscription) => Some(subscription.clone()),
-                Err(error) => recover_in_picker(&azure, error, subscriptions, None, query, false)?,
+            let initial_active = active_subscription_id(&subscriptions);
+            let (selected, previous_active) = match unique_match(&query, &subscriptions) {
+                Ok(subscription) => (Some(subscription.clone()), initial_active),
+                Err(error) => {
+                    let choice =
+                        recover_in_picker(&azure, error, subscriptions, None, query, false)?;
+                    (
+                        choice.as_ref().map(|c| c.selected.clone()),
+                        choice.and_then(|c| c.previous_active_id),
+                    )
+                }
             };
-            (selected, false)
+            (selected, previous_active, false)
         }
         Command::Tenant { query, refresh } => {
             azure = AzureCli::from_env();
-            let selected = if let Some(query) = query {
+            let (selected, previous_active) = if let Some(query) = query {
                 let (subscriptions, descriptions) = load_tenant_query_accounts(&azure, refresh)?;
+                let initial_active = active_subscription_id(&subscriptions);
                 let tenants = tenants_from_subscriptions(&subscriptions, &descriptions);
                 match unique_tenant_match(&query, &tenants) {
-                    Ok(tenant) => Some(subscriptions[tenant.subscription_index].clone()),
-                    Err(error) => recover_in_picker(
-                        &azure,
-                        error,
-                        subscriptions,
-                        Some(descriptions),
-                        query,
-                        true,
-                    )?,
+                    Ok(tenant) => (
+                        Some(subscriptions[tenant.subscription_index].clone()),
+                        initial_active,
+                    ),
+                    Err(error) => {
+                        let choice = recover_in_picker(
+                            &azure,
+                            error,
+                            subscriptions,
+                            Some(descriptions),
+                            query,
+                            true,
+                        )?;
+                        (
+                            choice.as_ref().map(|c| c.selected.clone()),
+                            choice.and_then(|c| c.previous_active_id),
+                        )
+                    }
                 }
             } else {
-                tui::choose_tenant(azure.clone(), refresh)?
+                let choice = tui::choose_tenant(azure.clone(), refresh)?;
+                (
+                    choice.as_ref().map(|c| c.selected.clone()),
+                    choice.and_then(|c| c.previous_active_id),
+                )
             };
-            (selected, true)
+            (selected, previous_active, true)
         }
     };
 
     if let Some(subscription) = selected
         && switch_subscription(&azure, &subscription, confirm_reauthentication)?
     {
+        if let Some(previous_id) = previous_active_id
+            .as_deref()
+            .filter(|&prev| prev != subscription.id)
+            && let Some(cache) = Cache::for_azure(azure.executable())
+        {
+            let _ = cache.save_previous_subscription(previous_id);
+        }
         println!("{}", switched_message(&subscription, tenant_mode));
     }
     Ok(())
@@ -133,6 +175,68 @@ fn switched_message(subscription: &Subscription, tenant_mode: bool) -> String {
     }
 }
 
+fn active_subscription_id(subscriptions: &[Subscription]) -> Option<String> {
+    previous_id_to_record(subscriptions, "").map(str::to_owned)
+}
+
+fn previous_id_to_record<'a>(
+    subscriptions: &'a [Subscription],
+    selected_id: &str,
+) -> Option<&'a str> {
+    subscriptions
+        .iter()
+        .find(|subscription| subscription.is_default)
+        .map(|subscription| subscription.id.as_str())
+        .filter(|&id| id != selected_id)
+}
+
+fn resolve_previous_subscription<'a>(
+    previous_id: Option<&str>,
+    subscriptions: &'a [Subscription],
+) -> Result<&'a Subscription, Box<dyn Error>> {
+    let Some(previous_id) = previous_id.filter(|id| !id.trim().is_empty()) else {
+        return Err(
+            "no previous subscription recorded yet; switch to another subscription first".into(),
+        );
+    };
+    subscriptions
+        .iter()
+        .find(|subscription| subscription.id.eq_ignore_ascii_case(previous_id))
+        .ok_or_else(|| {
+            format!(
+                "previous subscription '{previous_id}' is no longer enabled or available in Azure CLI"
+            )
+            .into()
+        })
+}
+
+fn current_context_message(
+    subscriptions: &[Subscription],
+    descriptions: &[TenantDescription],
+) -> Result<String, Box<dyn Error>> {
+    let Some(current) = subscriptions.iter().find(|sub| sub.is_default) else {
+        return Err("no active Azure CLI subscription found; run 'az login' or 'azc'".into());
+    };
+    let tenant_id = current.tenant_id.trim();
+    if tenant_id.is_empty() {
+        return Ok(format!("{} ({})", current.name, current.id));
+    }
+    let tenants = tenants_from_subscriptions(subscriptions, descriptions);
+    let tenant_display = tenants
+        .iter()
+        .find(|tenant| tenant.id.eq_ignore_ascii_case(tenant_id))
+        .map(model::Tenant::label)
+        .filter(|label| !label.eq_ignore_ascii_case(tenant_id))
+        .map_or_else(
+            || tenant_id.to_owned(),
+            |label| format!("{label} ({tenant_id})"),
+        );
+    Ok(format!(
+        "{} ({}) in tenant {}",
+        current.name, current.id, tenant_display
+    ))
+}
+
 fn can_open_picker() -> bool {
     io::stdin().is_terminal() && io::stdout().is_terminal()
 }
@@ -146,7 +250,7 @@ fn recover_in_picker(
     descriptions: Option<Vec<TenantDescription>>,
     query: String,
     tenant_mode: bool,
-) -> Result<Option<Subscription>, Box<dyn Error>> {
+) -> Result<Option<tui::PickerChoice>, Box<dyn Error>> {
     if !can_open_picker() {
         return Err(error.into());
     }
@@ -225,12 +329,12 @@ mod tests {
     use crate::model::Subscription;
 
     #[test]
-    fn formats_subscription_and_tenant_switch_confirmations() {
+    fn formats_subscription_tenant_and_current_messages() {
         let subscription = Subscription {
             id: "sub-id".to_owned(),
             name: "Payments".to_owned(),
             tenant_id: "tenant-a".to_owned(),
-            is_default: false,
+            is_default: true,
         };
 
         assert_eq!(
@@ -240,6 +344,53 @@ mod tests {
         assert_eq!(
             switched_message(&subscription, true),
             "Switched to tenant tenant-a via Payments (sub-id)"
+        );
+        let descriptions = [crate::model::TenantDescription {
+            tenant_id: "tenant-a".to_owned(),
+            display_name: "Contoso".to_owned(),
+            default_domain: "contoso.example".to_owned(),
+        }];
+        assert_eq!(
+            super::current_context_message(&[subscription.clone()], &descriptions).unwrap(),
+            "Payments (sub-id) in tenant Contoso (contoso.example) (tenant-a)"
+        );
+        assert_eq!(
+            super::current_context_message(&[subscription], &[]).unwrap(),
+            "Payments (sub-id) in tenant tenant-a"
+        );
+    }
+
+    #[test]
+    fn resolves_previous_subscription_and_updates_history_only_on_distinct_switch() {
+        let subscriptions = vec![
+            Subscription {
+                id: "alpha-id".to_owned(),
+                name: "Alpha".to_owned(),
+                tenant_id: "tenant-a".to_owned(),
+                is_default: true,
+            },
+            Subscription {
+                id: "beta-id".to_owned(),
+                name: "Beta".to_owned(),
+                tenant_id: "tenant-b".to_owned(),
+                is_default: false,
+            },
+        ];
+        assert!(super::resolve_previous_subscription(None, &subscriptions).is_err());
+        assert!(super::resolve_previous_subscription(Some("missing"), &subscriptions).is_err());
+        assert_eq!(
+            super::resolve_previous_subscription(Some("beta-id"), &subscriptions)
+                .unwrap()
+                .name,
+            "Beta"
+        );
+        assert_eq!(
+            super::previous_id_to_record(&subscriptions, "beta-id"),
+            Some("alpha-id")
+        );
+        assert_eq!(
+            super::previous_id_to_record(&subscriptions, "alpha-id"),
+            None
         );
     }
 
@@ -255,27 +406,17 @@ mod tests {
             hint::black_box,
             os::unix::fs::PermissionsExt,
             path::PathBuf,
-            sync::{
-                Mutex, MutexGuard,
-                atomic::{AtomicU64, Ordering},
-            },
+            sync::atomic::{AtomicU64, Ordering},
             time::Instant,
         };
 
-        // Serialize env override and executable creation across Unix tests in this module.
-        static FAKE_AZ_LOCK: Mutex<()> = Mutex::new(());
-
         struct FakeAzure {
             directory: PathBuf,
-            previous_az_bin: Option<std::ffi::OsString>,
-            _guard: MutexGuard<'static, ()>,
+            azure: AzureCli,
         }
 
         impl FakeAzure {
             fn new(script_body: &str) -> Self {
-                let guard = FAKE_AZ_LOCK
-                    .lock()
-                    .unwrap_or_else(|error| error.into_inner());
                 static NEXT: AtomicU64 = AtomicU64::new(0);
                 let directory = env::temp_dir().join(format!(
                     "azc-main-tenant-query-test-{}-{}",
@@ -286,16 +427,9 @@ mod tests {
                 let script_path = directory.join("az");
                 fs::write(&script_path, script_body).unwrap();
                 fs::set_permissions(&script_path, fs::Permissions::from_mode(0o700)).unwrap();
-                let previous_az_bin = env::var_os("AZC_AZ_BIN");
-                // SAFETY: `FAKE_AZ_LOCK` serializes all reads/writes of `AZC_AZ_BIN` in `main::tests`,
-                // and no other unit test in the crate mutates `AZC_AZ_BIN`.
-                unsafe {
-                    env::set_var("AZC_AZ_BIN", &script_path);
-                }
                 Self {
                     directory,
-                    previous_az_bin,
-                    _guard: guard,
+                    azure: AzureCli::with_executable(script_path),
                 }
             }
 
@@ -303,20 +437,12 @@ mod tests {
                 &self,
                 refresh: bool,
             ) -> Result<(Vec<Subscription>, Vec<TenantDescription>), AzureError> {
-                let azure = AzureCli::from_env();
-                load_tenant_query_accounts(&azure, refresh)
+                load_tenant_query_accounts(&self.azure, refresh)
             }
         }
 
         impl Drop for FakeAzure {
             fn drop(&mut self) {
-                // SAFETY: `self._guard` is still held while restoring `AZC_AZ_BIN`.
-                unsafe {
-                    match &self.previous_az_bin {
-                        Some(value) => env::set_var("AZC_AZ_BIN", value),
-                        None => env::remove_var("AZC_AZ_BIN"),
-                    }
-                }
                 let _ = fs::remove_dir_all(&self.directory);
             }
         }
@@ -341,7 +467,7 @@ case "$*" in
 [{"id":"sub-1","name":"One","tenantId":"tenant-a","isDefault":true},{"id":"sub-2","name":"Two","tenantId":"tenant-b"}]
 EOF
     ;;
-  'rest --method get --url https://management.azure.com/tenants?api-version=2022-12-01 --query value[].{tenantId:tenantId,displayName:displayName,defaultDomain:defaultDomain} --output json')
+  'rest --method get --url /tenants?api-version=2022-12-01 --query value[].{tenantId:tenantId,displayName:displayName,defaultDomain:defaultDomain} --output json')
     touch "$directory/tenants-started"
     cat <<'EOF'
 [{"tenantId":"tenant-a","displayName":"Contoso","defaultDomain":"contoso.example"}]
@@ -379,7 +505,7 @@ case "$*" in
     echo 'ERROR: Please run "az login" to setup account.' >&2
     exit 1
     ;;
-  'rest --method get --url https://management.azure.com/tenants?api-version=2022-12-01 --query value[].{tenantId:tenantId,displayName:displayName,defaultDomain:defaultDomain} --output json')
+  'rest --method get --url /tenants?api-version=2022-12-01 --query value[].{tenantId:tenantId,displayName:displayName,defaultDomain:defaultDomain} --output json')
     sleep 0.1
     touch "$directory/rest-finished"
     echo '[]'
@@ -416,7 +542,7 @@ EOF
 [{"id":"sub-1","name":"One","tenantId":"tenant-a"},{"id":"sub-2","name":"Two","tenantId":"tenant-b","isDefault":true}]
 EOF
     ;;
-  'rest --method get --url https://management.azure.com/tenants?api-version=2022-12-01 --query value[].{tenantId:tenantId,displayName:displayName,defaultDomain:defaultDomain} --output json')
+  'rest --method get --url /tenants?api-version=2022-12-01 --query value[].{tenantId:tenantId,displayName:displayName,defaultDomain:defaultDomain} --output json')
     if [ ! -f "$directory/refresh-finished" ]; then
       echo 'ERROR: rest started before --refresh finished' >&2
       exit 3
@@ -452,7 +578,7 @@ esac
         #[test]
         #[ignore = "benchmark: cargo test --release --locked -- --ignored --nocapture bench_direct_tenant_query_account_loading"]
         fn bench_direct_tenant_query_account_loading() {
-            let _fake = FakeAzure::new(
+            let fake = FakeAzure::new(
                 r#"#!/bin/sh
 sleep 0.15
 case "$*" in
@@ -461,7 +587,7 @@ case "$*" in
 [{"id":"sub-1","name":"One","tenantId":"tenant-a","isDefault":true},{"id":"sub-2","name":"Two","tenantId":"tenant-b"}]
 EOF
     ;;
-  'rest --method get --url https://management.azure.com/tenants?api-version=2022-12-01 --query value[].{tenantId:tenantId,displayName:displayName,defaultDomain:defaultDomain} --output json')
+  'rest --method get --url /tenants?api-version=2022-12-01 --query value[].{tenantId:tenantId,displayName:displayName,defaultDomain:defaultDomain} --output json')
     cat <<'EOF'
 [{"tenantId":"tenant-a","displayName":"Contoso","defaultDomain":"contoso.example"}]
 EOF
@@ -475,17 +601,17 @@ EOF
 esac
 "#,
             );
-            let azure = AzureCli::from_env();
+            let azure = &fake.azure;
 
             // Warmup
-            let _ = black_box(load_tenant_query_accounts(black_box(&azure), false).unwrap());
+            let _ = black_box(load_tenant_query_accounts(black_box(azure), false).unwrap());
 
             let runs = 5;
             let mut samples_ms = Vec::with_capacity(runs);
             for _ in 0..runs {
                 let start = Instant::now();
                 let loaded =
-                    load_tenant_query_accounts(black_box(&azure), black_box(false)).unwrap();
+                    load_tenant_query_accounts(black_box(azure), black_box(false)).unwrap();
                 black_box(loaded);
                 samples_ms.push(start.elapsed().as_secs_f64() * 1000.0);
             }

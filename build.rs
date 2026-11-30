@@ -8,24 +8,27 @@ fn main() {
     println!("cargo::rerun-if-changed=build.rs");
     println!("cargo::rerun-if-env-changed=RELEASE_COMMIT");
     println!("cargo::rerun-if-env-changed=SOURCE_DATE_EPOCH");
-    if let Some(manifest_dir) = env::var_os("CARGO_MANIFEST_DIR") {
-        for path in git_watch_paths(Path::new(&manifest_dir)) {
+    let manifest_dir = env::var_os("CARGO_MANIFEST_DIR").map(PathBuf::from);
+    if let Some(manifest_dir) = manifest_dir.as_deref() {
+        for path in git_watch_paths(manifest_dir) {
             println!("cargo::rerun-if-changed={}", path.display());
         }
     }
-    let release_commit = env::var("RELEASE_COMMIT").ok();
-    let prebuilt_release = is_prebuilt_release(release_commit.as_deref());
-    let commit = release_commit
+    let commit = env::var("RELEASE_COMMIT")
+        .ok()
         .filter(|value| !value.trim().is_empty())
-        .or_else(|| git_output(&["rev-parse", "HEAD"]))
+        .or_else(|| git_output(manifest_dir.as_deref(), &["rev-parse", "HEAD"]))
         .unwrap_or_else(|| "unknown".to_owned());
     let source_date_epoch = env::var("SOURCE_DATE_EPOCH")
         .ok()
         .and_then(|value| value.parse::<u64>().ok())
         .or_else(|| {
-            git_output(&["show", "-s", "--format=%ct", "HEAD"])?
-                .parse()
-                .ok()
+            git_output(
+                manifest_dir.as_deref(),
+                &["show", "-s", "--format=%ct", "HEAD"],
+            )?
+            .parse()
+            .ok()
         })
         .unwrap_or(0);
 
@@ -34,14 +37,6 @@ fn main() {
         "cargo::rustc-env=AZC_BUILD_DATE={}",
         unix_epoch_date(source_date_epoch)
     );
-    println!(
-        "cargo::rustc-env=AZC_PREBUILT_RELEASE={}",
-        if prebuilt_release { "1" } else { "0" }
-    );
-}
-
-fn is_prebuilt_release(release_commit: Option<&str>) -> bool {
-    release_commit.is_some_and(|value| !value.trim().is_empty())
 }
 
 fn git_watch_paths(manifest_dir: &Path) -> Vec<PathBuf> {
@@ -97,8 +92,12 @@ fn resolve_common_dir(git_dir: &Path) -> PathBuf {
     }
 }
 
-fn git_output(arguments: &[&str]) -> Option<String> {
-    let output = Command::new("git").args(arguments).output().ok()?;
+fn git_output(manifest_dir: Option<&Path>, arguments: &[&str]) -> Option<String> {
+    let mut command = Command::new("git");
+    if let Some(manifest_dir) = manifest_dir {
+        command.current_dir(manifest_dir);
+    }
+    let output = command.args(arguments).output().ok()?;
     if !output.status.success() {
         return None;
     }
@@ -138,7 +137,7 @@ mod tests {
         time::{SystemTime, UNIX_EPOCH},
     };
 
-    use super::{git_watch_paths, is_prebuilt_release, unix_epoch_date};
+    use super::{git_output, git_watch_paths, unix_epoch_date};
 
     struct TempDir(PathBuf);
 
@@ -259,9 +258,8 @@ mod tests {
     }
 
     #[test]
-    fn detects_prebuilt_release_from_release_commit_env() {
-        assert!(!is_prebuilt_release(None));
-        assert!(!is_prebuilt_release(Some("")));
-        assert!(is_prebuilt_release(Some("0123456789abcdef")));
+    fn git_output_respects_supplied_manifest_directory() {
+        let temp = TempDir::new("git-cwd");
+        assert!(git_output(Some(temp.path()), &["rev-parse", "HEAD"]).is_none());
     }
 }

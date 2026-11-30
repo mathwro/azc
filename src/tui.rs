@@ -43,17 +43,23 @@ struct AccountLoader {
     accounts: Receiver<LoadedAccounts>,
     refresh: SyncSender<()>,
 }
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PickerChoice {
+    pub selected: Subscription,
+    pub previous_active_id: Option<String>,
+}
+
 pub fn choose_subscription(
     azure: AzureCli,
     refresh: bool,
-) -> Result<Option<Subscription>, Box<dyn Error>> {
+) -> Result<Option<PickerChoice>, Box<dyn Error>> {
     choose(azure, refresh, false)
 }
 
 pub fn choose_tenant(
     azure: AzureCli,
     refresh: bool,
-) -> Result<Option<Subscription>, Box<dyn Error>> {
+) -> Result<Option<PickerChoice>, Box<dyn Error>> {
     choose(azure, refresh, true)
 }
 
@@ -64,7 +70,7 @@ pub fn choose_from_query(
     query: String,
     tenant_mode: bool,
     shortlist: Option<Vec<usize>>,
-) -> Result<Option<Subscription>, Box<dyn Error>> {
+) -> Result<Option<PickerChoice>, Box<dyn Error>> {
     let initial_load = if descriptions.is_some() {
         InitialLoad::Ready
     } else {
@@ -78,7 +84,7 @@ fn choose(
     azure: AzureCli,
     refresh: bool,
     tenant_mode: bool,
-) -> Result<Option<Subscription>, Box<dyn Error>> {
+) -> Result<Option<PickerChoice>, Box<dyn Error>> {
     choose_with_app(
         load_in_background(azure, InitialLoad::Accounts { refresh }),
         App::for_accounts(tenant_mode, refresh),
@@ -88,7 +94,7 @@ fn choose(
 fn choose_with_app(
     loader: AccountLoader,
     app: App,
-) -> Result<Option<Subscription>, Box<dyn Error>> {
+) -> Result<Option<PickerChoice>, Box<dyn Error>> {
     let mut terminal = ratatui::try_init()?;
     let result = run(&mut terminal, loader, app);
     let restore_result = ratatui::try_restore();
@@ -105,7 +111,10 @@ fn load_in_background(azure: AzureCli, initial_load: InitialLoad) -> AccountLoad
     let (request, requests) = mpsc::sync_channel(1);
     thread::spawn(move || {
         let connected = match initial_load {
-            InitialLoad::Accounts { refresh } => load_accounts(&azure, refresh, &sender),
+            InitialLoad::Accounts { refresh } => {
+                let cache = Cache::for_azure(azure.executable());
+                load_accounts(&azure, cache.as_ref(), refresh, &sender)
+            }
             InitialLoad::TenantMetadata => sender
                 .send(LoadedAccounts::Tenants(
                     azure.list_tenants().unwrap_or_default(),
@@ -117,7 +126,8 @@ fn load_in_background(azure: AzureCli, initial_load: InitialLoad) -> AccountLoad
             return;
         }
         for () in requests {
-            if !load_accounts(&azure, true, &sender) {
+            let cache = Cache::for_azure(azure.executable());
+            if !load_accounts(&azure, cache.as_ref(), true, &sender) {
                 break;
             }
         }
@@ -128,13 +138,17 @@ fn load_in_background(azure: AzureCli, initial_load: InitialLoad) -> AccountLoad
     }
 }
 
-fn load_accounts(azure: &AzureCli, refresh: bool, sender: &Sender<LoadedAccounts>) -> bool {
+fn load_accounts(
+    azure: &AzureCli,
+    cache: Option<&Cache>,
+    refresh: bool,
+    sender: &Sender<LoadedAccounts>,
+) -> bool {
     if refresh && sender.send(LoadedAccounts::RefreshStarted).is_err() {
         return false;
     }
-    let cache = Cache::for_azure(azure.executable());
     let mut previous_descriptions = Vec::new();
-    if !refresh && let Some(snapshot) = cache.as_ref().and_then(Cache::load) {
+    if !refresh && let Some(snapshot) = cache.and_then(Cache::load) {
         previous_descriptions.clone_from(&snapshot.descriptions);
         if sender
             .send(LoadedAccounts::Cached(
@@ -160,7 +174,7 @@ fn load_accounts(azure: &AzureCli, refresh: bool, sender: &Sender<LoadedAccounts
         };
         // Save and publish subscriptions before waiting for tenant metadata, keeping
         // previous tenant labels in case the user switches before metadata arrives.
-        if let Some(cache) = &cache {
+        if let Some(cache) = cache {
             let _ = cache.save(&subscriptions, &previous_descriptions);
         }
         if sender
@@ -176,7 +190,7 @@ fn load_accounts(azure: &AzureCli, refresh: bool, sender: &Sender<LoadedAccounts
             None => azure.list_tenants(),
         }
         .unwrap_or_default();
-        if let Some(cache) = &cache {
+        if let Some(cache) = cache {
             let _ = cache.save(&subscriptions, &descriptions);
         }
         sender.send(LoadedAccounts::Tenants(descriptions)).is_ok()
@@ -195,13 +209,13 @@ fn run(
     terminal: &mut DefaultTerminal,
     loader: AccountLoader,
     mut app: App,
-) -> Result<Option<Subscription>, Box<dyn Error>> {
+) -> Result<Option<PickerChoice>, Box<dyn Error>> {
     let mut dirty = true;
     loop {
         let outcome = app.receive_accounts(&loader.accounts);
         dirty |= outcome.changed;
         if outcome.action == Some(Action::Select) {
-            return Ok(app.selected().cloned());
+            return Ok(app.choice());
         }
         if dirty {
             terminal.draw(|frame| render(frame, &mut app))?;
@@ -215,7 +229,7 @@ fn run(
                     if let Some(action) = app.handle_key(key) {
                         match action {
                             Action::Cancel => return Ok(None),
-                            Action::Select => return Ok(app.selected().cloned()),
+                            Action::Select => return Ok(app.choice()),
                             Action::Refresh => {
                                 if loader.refresh.try_send(()).is_err() {
                                     app.load_state = LoadState::Idle;
@@ -271,6 +285,7 @@ struct App {
     tenant_scope: Option<String>,
     scope_to_current_tenant: bool,
     shortlist: Option<Vec<usize>>,
+    viewport_rows: usize,
 }
 
 impl App {
@@ -299,6 +314,7 @@ impl App {
             tenant_scope: None,
             scope_to_current_tenant: true,
             shortlist: None,
+            viewport_rows: 10,
         }
     }
 
@@ -486,6 +502,10 @@ impl App {
                     self.previous();
                     return None;
                 }
+                KeyCode::Backspace => {
+                    self.delete_word();
+                    return None;
+                }
                 _ => {}
             }
         }
@@ -502,6 +522,10 @@ impl App {
                     self.tenant_mode = !self.tenant_mode;
                     self.query.clear();
                     self.refresh_filter();
+                    None
+                }
+                KeyCode::Char('a') if self.shortlist.is_none() && !self.tenant_mode => {
+                    self.toggle_all_tenants();
                     None
                 }
                 KeyCode::Char('b') if self.shortlist.is_some() => {
@@ -525,6 +549,10 @@ impl App {
                 KeyCode::Char('u') => {
                     self.query.clear();
                     self.refresh_filter();
+                    None
+                }
+                KeyCode::Char('w') => {
+                    self.delete_word();
                     None
                 }
                 KeyCode::Char('n') => {
@@ -562,6 +590,14 @@ impl App {
             }
             KeyCode::Down => {
                 self.next();
+                None
+            }
+            KeyCode::PageUp => {
+                self.page_up();
+                None
+            }
+            KeyCode::PageDown => {
+                self.page_down();
                 None
             }
             KeyCode::Home => {
@@ -632,6 +668,19 @@ impl App {
         self.subscriptions.get(self.selected_index()?)
     }
 
+    fn choice(&self) -> Option<PickerChoice> {
+        let selected = self.selected()?.clone();
+        let previous_active_id = self
+            .subscriptions
+            .iter()
+            .find(|sub| sub.is_default)
+            .map(|sub| sub.id.clone());
+        Some(PickerChoice {
+            selected,
+            previous_active_id,
+        })
+    }
+
     fn selected_index(&self) -> Option<usize> {
         self.list_state
             .selected()
@@ -668,6 +717,65 @@ impl App {
             }
         });
         self.list_state.select(Some(previous));
+    }
+
+    fn page_down(&mut self) {
+        if self.filtered.is_empty() {
+            return;
+        }
+        let step = self.viewport_rows.max(1);
+        let last = self.filtered.len() - 1;
+        let next = self
+            .list_state
+            .selected()
+            .map_or(0, |selected| selected.saturating_add(step).min(last));
+        self.list_state.select(Some(next));
+    }
+
+    fn page_up(&mut self) {
+        if self.filtered.is_empty() {
+            return;
+        }
+        let step = self.viewport_rows.max(1);
+        let previous = self
+            .list_state
+            .selected()
+            .map_or(0, |selected| selected.saturating_sub(step));
+        self.list_state.select(Some(previous));
+    }
+
+    fn delete_word(&mut self) {
+        let trimmed_end = self.query.trim_end_matches(char::is_whitespace).len();
+        let word_start = self.query[..trimmed_end]
+            .rfind(char::is_whitespace)
+            .map_or(0, |pos| {
+                pos + self.query[pos..].chars().next().map_or(0, char::len_utf8)
+            });
+        if word_start < self.query.len() {
+            self.query.truncate(word_start);
+            self.refresh_filter();
+        }
+    }
+
+    fn toggle_all_tenants(&mut self) {
+        let selected_id = self.selected().map(|sub| sub.id.clone());
+        if self.scoped_tenant_id().is_some() {
+            self.tenant_scope = None;
+            self.scope_to_current_tenant = false;
+        } else {
+            self.scope_to_current_tenant = true;
+        }
+        self.refresh_filter();
+        if let Some(id) = selected_id {
+            self.list_state.select(
+                self.filtered
+                    .iter()
+                    .position(|&index| self.subscriptions[index].id == id),
+            );
+            if self.list_state.selected().is_none() && !self.filtered.is_empty() {
+                self.list_state.select(Some(0));
+            }
+        }
     }
 
     fn select_first(&mut self) {
@@ -751,81 +859,19 @@ fn current_tenant_label(app: &App) -> String {
 }
 
 fn render_list(frame: &mut Frame, app: &mut App, area: Rect) {
-    let items = if app.tenant_mode {
-        app.filtered
-            .iter()
-            .filter_map(|&index| app.tenants.get(index))
-            .map(|tenant| {
-                let marker = if tenant.is_current { "● " } else { "  " };
-                let marker_style = if tenant.is_current {
-                    Style::new().fg(Color::Green)
-                } else {
-                    Style::new()
-                };
-                let id_style = if tenant.is_current {
-                    Style::new().add_modifier(Modifier::BOLD)
-                } else {
-                    Style::new()
-                };
-
-                ListItem::new(vec![
-                    Line::from(vec![
-                        Span::styled(marker, marker_style),
-                        Span::styled(tenant.label(), id_style),
-                    ]),
-                    Line::styled(
-                        format!(
-                            "  {} · {} subscription(s)",
-                            tenant.id, tenant.subscription_count
-                        ),
-                        Style::new().fg(Color::DarkGray),
-                    ),
-                ])
-            })
-            .collect::<Vec<_>>()
-    } else {
-        app.filtered
-            .iter()
-            .filter_map(|&index| app.subscriptions.get(index))
-            .map(|subscription| {
-                let marker = if subscription.is_default {
-                    "● "
-                } else {
-                    "  "
-                };
-                let marker_style = if subscription.is_default {
-                    Style::new().fg(Color::Green)
-                } else {
-                    Style::new()
-                };
-                let name_style = if subscription.is_default {
-                    Style::new().add_modifier(Modifier::BOLD)
-                } else {
-                    Style::new()
-                };
-
-                ListItem::new(Line::from(vec![
-                    Span::styled(marker, marker_style),
-                    Span::styled(subscription.name.as_str(), name_style),
-                    Span::styled(
-                        format!("  {}", subscription.id),
-                        Style::new().fg(Color::DarkGray),
-                    ),
-                ]))
-            })
-            .collect::<Vec<_>>()
-    };
-
-    let tenant_scope = app.scoped_tenant_id();
+    let tenant_scope = app.scoped_tenant_id().map(str::to_owned);
+    let show_tenant_column = !app.tenant_mode && tenant_scope.is_none() && app.tenants.len() > 1;
     let list_name = if app.tenant_mode {
         "Tenants".to_owned()
-    } else if let Some(id) = tenant_scope {
+    } else if let Some(id) = tenant_scope.as_deref() {
         let label = app
             .tenants
             .iter()
             .find(|tenant| tenant.id.eq_ignore_ascii_case(id))
             .map_or_else(|| id.to_owned(), Tenant::label);
         format!("Subscriptions in {label}")
+    } else if app.shortlist.is_none() && app.tenants.len() > 1 {
+        "Subscriptions (all tenants)".to_owned()
     } else {
         "Subscriptions".to_owned()
     };
@@ -855,7 +901,7 @@ fn render_list(frame: &mut Frame, app: &mut App, area: Rect) {
         let current_tenant = current_tenant_label(app);
         let total = if app.tenant_mode {
             app.tenants.len()
-        } else if let Some(id) = tenant_scope {
+        } else if let Some(id) = tenant_scope.as_deref() {
             app.tenants
                 .iter()
                 .find(|tenant| tenant.id.eq_ignore_ascii_case(id))
@@ -872,6 +918,115 @@ fn render_list(frame: &mut Frame, app: &mut App, area: Rect) {
         )
     };
 
+    let item_height = if app.tenant_mode { 2usize } else { 1usize };
+    let inner_height = area.height.saturating_sub(1) as usize;
+    let visible_capacity = (inner_height / item_height).max(1);
+    app.viewport_rows = visible_capacity;
+
+    let total_filtered = app.filtered.len();
+    let mut offset = app
+        .list_state
+        .offset()
+        .min(total_filtered.saturating_sub(1));
+    if let Some(selected) = app.list_state.selected() {
+        if selected < offset {
+            offset = selected;
+        } else if selected >= offset + visible_capacity {
+            offset = selected + 1 - visible_capacity;
+        }
+    } else {
+        offset = 0;
+    }
+    *app.list_state.offset_mut() = offset;
+
+    let end = (offset + visible_capacity).min(total_filtered);
+    let visible_slice = &app.filtered[offset..end];
+    let needles = highlight_needles(&app.query);
+
+    let items = if app.tenant_mode {
+        visible_slice
+            .iter()
+            .filter_map(|&index| app.tenants.get(index))
+            .map(|tenant| {
+                let marker = if tenant.is_current { "● " } else { "  " };
+                let marker_style = if tenant.is_current {
+                    Style::new().fg(Color::Green)
+                } else {
+                    Style::new()
+                };
+                let id_style = if tenant.is_current {
+                    Style::new().add_modifier(Modifier::BOLD)
+                } else {
+                    Style::new()
+                };
+                let label = tenant.label();
+                let mut top_spans = Vec::with_capacity(4);
+                top_spans.push(Span::styled(marker, marker_style));
+                push_highlighted_spans(&mut top_spans, &label, id_style, &needles);
+
+                let mut bottom_spans = Vec::with_capacity(4);
+                let muted = Style::new().fg(Color::DarkGray);
+                bottom_spans.push(Span::styled("  ", muted));
+                push_highlighted_spans(&mut bottom_spans, &tenant.id, muted, &needles);
+                bottom_spans.push(Span::styled(
+                    format!(" · {} subscription(s)", tenant.subscription_count),
+                    muted,
+                ));
+
+                ListItem::new(vec![Line::from(top_spans), Line::from(bottom_spans)])
+            })
+            .collect::<Vec<_>>()
+    } else {
+        visible_slice
+            .iter()
+            .filter_map(|&index| app.subscriptions.get(index))
+            .map(|subscription| {
+                let marker = if subscription.is_default {
+                    "● "
+                } else {
+                    "  "
+                };
+                let marker_style = if subscription.is_default {
+                    Style::new().fg(Color::Green)
+                } else {
+                    Style::new()
+                };
+                let name_style = if subscription.is_default {
+                    Style::new().add_modifier(Modifier::BOLD)
+                } else {
+                    Style::new()
+                };
+                let muted = Style::new().fg(Color::DarkGray);
+                let mut spans = Vec::with_capacity(6);
+                spans.push(Span::styled(marker, marker_style));
+                push_highlighted_spans(&mut spans, &subscription.name, name_style, &needles);
+                spans.push(Span::styled("  ", muted));
+                push_highlighted_spans(&mut spans, &subscription.id, muted, &needles);
+                if show_tenant_column {
+                    let tenant_id = subscription.tenant_id.trim();
+                    if !tenant_id.is_empty() {
+                        let tenant_label = app
+                            .tenants
+                            .iter()
+                            .find(|t| t.id.eq_ignore_ascii_case(tenant_id))
+                            .map_or_else(|| tenant_id.to_owned(), Tenant::label);
+                        spans.push(Span::styled(" · ", muted));
+                        push_highlighted_spans(&mut spans, &tenant_label, muted, &needles);
+                    }
+                }
+                ListItem::new(Line::from(spans))
+            })
+            .collect::<Vec<_>>()
+    };
+
+    let mut view_state = ListState::default();
+    view_state.select(
+        app.list_state
+            .selected()
+            .and_then(|sel| sel.checked_sub(offset))
+            .filter(|&rel| rel < items.len()),
+    );
+
     let list = List::new(items)
         .block(
             Block::new()
@@ -886,7 +1041,7 @@ fn render_list(frame: &mut Frame, app: &mut App, area: Rect) {
                 .bg(Color::Cyan)
                 .add_modifier(Modifier::BOLD),
         );
-    frame.render_stateful_widget(list, area, &mut app.list_state);
+    frame.render_stateful_widget(list, area, &mut view_state);
 
     if !app.is_loading() && app.load_error.is_none() && app.filtered.is_empty() {
         let message = if app.tenant_mode {
@@ -907,6 +1062,182 @@ fn render_list(frame: &mut Frame, app: &mut App, area: Rect) {
             area,
         );
     }
+}
+
+fn highlight_needles(query: &str) -> Vec<String> {
+    let trimmed = query.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    let lower = trimmed.to_lowercase();
+    let parts: Vec<&str> = lower
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|part| !part.is_empty())
+        .collect();
+    if parts.len() > 1 {
+        let mut needles = Vec::with_capacity(parts.len() + 1);
+        needles.push(lower.clone());
+        for part in parts {
+            if !needles.iter().any(|existing| existing == part) {
+                needles.push(part.to_owned());
+            }
+        }
+        needles
+    } else {
+        vec![lower]
+    }
+}
+
+fn push_highlighted_spans<'a>(
+    spans: &mut Vec<Span<'a>>,
+    text: &str,
+    base_style: Style,
+    needles: &[String],
+) {
+    if needles.is_empty() || text.is_empty() {
+        spans.push(Span::styled(text.to_owned(), base_style));
+        return;
+    }
+    let ranges = match_byte_ranges(text, needles);
+    if ranges.is_empty() {
+        spans.push(Span::styled(text.to_owned(), base_style));
+        return;
+    }
+    let highlight_style = base_style
+        .fg(Color::Cyan)
+        .add_modifier(Modifier::BOLD | Modifier::UNDERLINED);
+    let mut cursor = 0;
+    for (start, end) in ranges {
+        if cursor < start {
+            spans.push(Span::styled(text[cursor..start].to_owned(), base_style));
+        }
+        spans.push(Span::styled(text[start..end].to_owned(), highlight_style));
+        cursor = end;
+    }
+    if cursor < text.len() {
+        spans.push(Span::styled(text[cursor..].to_owned(), base_style));
+    }
+}
+
+fn match_byte_ranges(text: &str, needles: &[String]) -> Vec<(usize, usize)> {
+    if text.is_ascii() && needles.iter().all(|n| n.is_ascii()) {
+        if let Some(first) = needles.first()
+            && needles.len() > 1
+            && let Some(pos) = find_ascii_case_insensitive(text.as_bytes(), first.as_bytes(), 0)
+        {
+            return vec![(pos, pos + first.len())];
+        }
+        let active_needles = if needles.len() > 1 {
+            &needles[1..]
+        } else {
+            needles
+        };
+        let mut ranges = Vec::new();
+        let bytes = text.as_bytes();
+        for needle in active_needles {
+            let nb = needle.as_bytes();
+            if nb.is_empty() {
+                continue;
+            }
+            let mut from = 0;
+            while let Some(pos) = find_ascii_case_insensitive(bytes, nb, from) {
+                ranges.push((pos, pos + nb.len()));
+                from = pos + nb.len();
+            }
+        }
+        return merge_ranges(ranges);
+    }
+
+    // Unicode fallback mapping char indices back to UTF-8 byte offsets.
+    let mut lower = String::with_capacity(text.len());
+    let mut lower_to_orig = Vec::with_capacity(text.len() + 1);
+    for (byte_idx, ch) in text.char_indices() {
+        for lc in ch.to_lowercase() {
+            let start = lower.len();
+            lower.push(lc);
+            for _ in start..lower.len() {
+                lower_to_orig.push(byte_idx);
+            }
+        }
+    }
+    lower_to_orig.push(text.len());
+
+    let map_range = |l_start: usize, l_end: usize| -> Option<(usize, usize)> {
+        let orig_start = *lower_to_orig.get(l_start)?;
+        // Walk to end of original char covering (l_end - 1)
+        let last_orig_char_start = *lower_to_orig.get(l_end.checked_sub(1)?)?;
+        let orig_end = last_orig_char_start
+            + text[last_orig_char_start..]
+                .chars()
+                .next()
+                .map_or(0, char::len_utf8);
+        Some((orig_start, orig_end))
+    };
+
+    if let Some(first) = needles.first()
+        && needles.len() > 1
+        && let Some(pos) = lower.find(first.as_str())
+        && let Some(range) = map_range(pos, pos + first.len())
+    {
+        return vec![range];
+    }
+    let active_needles = if needles.len() > 1 {
+        &needles[1..]
+    } else {
+        needles
+    };
+    let mut ranges = Vec::new();
+    for needle in active_needles {
+        if needle.is_empty() {
+            continue;
+        }
+        let mut from = 0;
+        while let Some(rel) = lower[from..].find(needle.as_str()) {
+            let l_start = from + rel;
+            let l_end = l_start + needle.len();
+            if let Some(range) = map_range(l_start, l_end) {
+                ranges.push(range);
+            }
+            from = l_end;
+        }
+    }
+    merge_ranges(ranges)
+}
+
+fn find_ascii_case_insensitive(haystack: &[u8], needle: &[u8], from: usize) -> Option<usize> {
+    if needle.is_empty() || haystack.len() < from + needle.len() {
+        return None;
+    }
+    let limit = haystack.len() - needle.len();
+    let first_lower = needle[0].to_ascii_lowercase();
+    let first_upper = needle[0].to_ascii_uppercase();
+    for pos in from..=limit {
+        let b = haystack[pos];
+        if (b == first_lower || b == first_upper)
+            && haystack[pos..pos + needle.len()].eq_ignore_ascii_case(needle)
+        {
+            return Some(pos);
+        }
+    }
+    None
+}
+
+fn merge_ranges(mut ranges: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
+    if ranges.len() <= 1 {
+        return ranges;
+    }
+    ranges.sort_unstable_by_key(|&(start, _)| start);
+    let mut merged: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
+    for (start, end) in ranges {
+        if let Some(last) = merged.last_mut()
+            && start <= last.1
+        {
+            last.1 = last.1.max(end);
+        } else {
+            merged.push((start, end));
+        }
+    }
+    merged
 }
 
 fn render_footer(frame: &mut Frame, app: &App, area: Rect) {
@@ -937,9 +1268,18 @@ fn render_footer(frame: &mut Frame, app: &App, area: Rect) {
         return;
     }
     let current_tenant = current_tenant_label(app);
+    let scope_hint = if !app.tenant_mode && app.tenants.len() > 1 {
+        if app.scoped_tenant_id().is_some() {
+            " · Ctrl+A all tenants"
+        } else {
+            " · Ctrl+A current tenant"
+        }
+    } else {
+        ""
+    };
     let status = if app.selected().is_some() {
         format!(
-            " Enter {} · Ctrl+R refresh · Ctrl+T {} · Esc cancel · current tenant {} ",
+            " Enter {} · Ctrl+R refresh · Ctrl+T {}{} · Esc cancel · current tenant {} ",
             if app.tenant_mode {
                 "subscriptions"
             } else {
@@ -950,16 +1290,18 @@ fn render_footer(frame: &mut Frame, app: &App, area: Rect) {
             } else {
                 "tenants"
             },
+            scope_hint,
             current_tenant
         )
     } else {
         format!(
-            " Type to search · Ctrl+R refresh · Ctrl+T {} · Esc cancel · current tenant {} ",
+            " Type to search · Ctrl+R refresh · Ctrl+T {}{} · Esc cancel · current tenant {} ",
             if app.tenant_mode {
                 "subscriptions"
             } else {
                 "tenants"
             },
+            scope_hint,
             current_tenant
         )
     };
@@ -1945,6 +2287,123 @@ mod tests {
     }
 
     #[test]
+    fn ctrl_a_toggles_between_scoped_tenant_and_all_tenants() {
+        let subscriptions: Vec<Subscription> = serde_json::from_str(
+            r#"[{"id":"a","name":"Alpha","tenantId":"tenant-a","isDefault":true},
+                {"id":"b","name":"Beta","tenantId":"tenant-b"},
+                {"id":"c","name":"Gamma","tenantId":"tenant-b"}]"#,
+        )
+        .unwrap();
+        let descriptions: Vec<TenantDescription> = serde_json::from_str(
+            r#"[{"tenantId":"tenant-a","displayName":"Tenant A"},
+                {"tenantId":"tenant-b","displayName":"Tenant B"}]"#,
+        )
+        .unwrap();
+        let mut app = App::new(false);
+        app.load_state = LoadState::Idle;
+        app.descriptions = descriptions;
+        app.replace_subscriptions(subscriptions.into());
+
+        assert_eq!(app.filtered, vec![0]);
+        assert_eq!(app.selected().unwrap().id, "a");
+
+        // Ctrl+A switches to all tenants and preserves selected subscription "a".
+        app.handle_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL));
+        assert_eq!(app.filtered, vec![0, 1, 2]);
+        assert_eq!(app.selected().unwrap().id, "a");
+
+        let mut terminal = Terminal::new(TestBackend::new(160, 10)).unwrap();
+        let frame = terminal.draw(|frame| render(frame, &mut app)).unwrap();
+        let rendered: String = frame
+            .buffer
+            .content()
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect();
+        assert!(rendered.contains("Subscriptions (all tenants) · 3 of 3"));
+        assert!(rendered.contains("Tenant A"));
+        assert!(rendered.contains("Tenant B"));
+        assert!(rendered.contains("Ctrl+A current tenant"));
+
+        // Ctrl+A again restores current-tenant scoping.
+        app.handle_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL));
+        assert_eq!(app.filtered, vec![0]);
+        assert_eq!(app.selected().unwrap().id, "a");
+
+        // After drilling into tenant-b via Ctrl+T + Enter, Ctrl+A also switches to all tenants.
+        app.handle_key(KeyEvent::new(KeyCode::Char('t'), KeyModifiers::CONTROL));
+        app.append_query("Tenant B");
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(app.filtered, vec![1, 2]);
+        app.handle_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL));
+        assert_eq!(app.filtered, vec![0, 1, 2]);
+    }
+
+    #[test]
+    fn page_navigation_and_word_deletion_shortcuts_work() {
+        let subscriptions: Vec<Subscription> = (0..25)
+            .map(|i| Subscription {
+                id: format!("id-{i:02}"),
+                name: format!("Sub {i:02}"),
+                tenant_id: "tenant".to_owned(),
+                is_default: i == 0,
+            })
+            .collect();
+        let mut app = App::new(false);
+        app.load_state = LoadState::Idle;
+        app.replace_subscriptions(subscriptions.into());
+
+        app.handle_key(KeyEvent::new(KeyCode::PageDown, KeyModifiers::NONE));
+        assert_eq!(app.list_state.selected(), Some(10));
+        app.handle_key(KeyEvent::new(KeyCode::PageDown, KeyModifiers::NONE));
+        assert_eq!(app.list_state.selected(), Some(20));
+        app.handle_key(KeyEvent::new(KeyCode::PageDown, KeyModifiers::NONE));
+        assert_eq!(app.list_state.selected(), Some(24));
+        app.handle_key(KeyEvent::new(KeyCode::PageUp, KeyModifiers::NONE));
+        assert_eq!(app.list_state.selected(), Some(14));
+        app.handle_key(KeyEvent::new(KeyCode::PageUp, KeyModifiers::NONE));
+        assert_eq!(app.list_state.selected(), Some(4));
+        app.handle_key(KeyEvent::new(KeyCode::PageUp, KeyModifiers::NONE));
+        assert_eq!(app.list_state.selected(), Some(0));
+
+        app.append_query("payments platform  prod ");
+        app.handle_key(KeyEvent::new(KeyCode::Char('w'), KeyModifiers::CONTROL));
+        assert_eq!(app.query, "payments platform  ");
+        app.handle_key(KeyEvent::new(KeyCode::Backspace, KeyModifiers::ALT));
+        assert_eq!(app.query, "payments ");
+        app.handle_key(KeyEvent::new(KeyCode::Char('w'), KeyModifiers::CONTROL));
+        assert_eq!(app.query, "");
+    }
+
+    #[test]
+    fn renders_match_highlights_on_visible_rows() {
+        let mut app = loaded_app();
+        // Contiguous match ("hr prod" in "HR Production") highlights the full span including space.
+        app.append_query("hr prod");
+        let mut terminal = Terminal::new(TestBackend::new(80, 10)).unwrap();
+        let frame = terminal.draw(|frame| render(frame, &mut app)).unwrap();
+        let row_cells = &frame.buffer.content()[320..400];
+        let highlighted_chars: String = row_cells
+            .iter()
+            .filter(|cell| cell.modifier.contains(ratatui::style::Modifier::UNDERLINED))
+            .map(|cell| cell.symbol())
+            .collect();
+        assert_eq!(highlighted_chars, "HR Prod");
+
+        // Separated out-of-order fragments ("prod hr") highlight each matched fragment.
+        app.handle_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
+        app.append_query("prod hr");
+        let frame = terminal.draw(|frame| render(frame, &mut app)).unwrap();
+        let row_cells = &frame.buffer.content()[320..400];
+        let highlighted_chars: String = row_cells
+            .iter()
+            .filter(|cell| cell.modifier.contains(ratatui::style::Modifier::UNDERLINED))
+            .map(|cell| cell.symbol())
+            .collect();
+        assert_eq!(highlighted_chars, "HRProd");
+    }
+
+    #[test]
     fn seeded_refresh_ignores_pending_metadata_and_keeps_the_selected_subscription() {
         let mut app = App::from_query(subscriptions(), None, "hr".to_owned(), false, None);
         app.next();
@@ -2186,13 +2645,12 @@ mod tests {
     #[cfg(unix)]
     mod loader_concurrency {
         use super::super::{LoadedAccounts, load_accounts};
-        use crate::azure::AzureCli;
+        use crate::{azure::AzureCli, cache::Cache};
         use std::{
             fs,
             os::unix::fs::PermissionsExt,
             path::PathBuf,
             sync::{
-                Mutex, MutexGuard,
                 atomic::{AtomicU64, Ordering},
                 mpsc,
             },
@@ -2200,18 +2658,13 @@ mod tests {
             time::Duration,
         };
 
-        static ENV_LOCK: Mutex<()> = Mutex::new(());
-
         pub(super) struct FakeLoaderEnv {
             pub(super) dir: PathBuf,
-            prev_az: Option<std::ffi::OsString>,
-            prev_cfg: Option<std::ffi::OsString>,
-            _guard: MutexGuard<'static, ()>,
+            pub(super) azure: AzureCli,
         }
 
         impl FakeLoaderEnv {
             pub(super) fn new(script: &str) -> Self {
-                let guard = ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner());
                 static NEXT: AtomicU64 = AtomicU64::new(0);
                 let dir = std::env::temp_dir().join(format!(
                     "azc-tui-loader-test-{}-{}",
@@ -2222,46 +2675,25 @@ mod tests {
                 let script_path = dir.join("az");
                 fs::write(&script_path, script).unwrap();
                 fs::set_permissions(&script_path, fs::Permissions::from_mode(0o700)).unwrap();
-                let prev_az = std::env::var_os("AZC_AZ_BIN");
-                let prev_cfg = std::env::var_os("AZURE_CONFIG_DIR");
-                // SAFETY: Protected by `ENV_LOCK` across tests in this module.
-                unsafe {
-                    std::env::set_var("AZC_AZ_BIN", &script_path);
-                    std::env::set_var("AZURE_CONFIG_DIR", dir.join("azure"));
-                }
                 Self {
                     dir,
-                    prev_az,
-                    prev_cfg,
-                    _guard: guard,
+                    azure: AzureCli::with_executable(script_path),
                 }
+            }
+
+            pub(super) fn cache(&self) -> Cache {
+                Cache::new(self.dir.join("azure"), self.azure.executable())
             }
         }
 
         impl Drop for FakeLoaderEnv {
             fn drop(&mut self) {
-                // SAFETY: Protected by `ENV_LOCK`.
-                unsafe {
-                    match &self.prev_az {
-                        Some(val) => std::env::set_var("AZC_AZ_BIN", val),
-                        None => std::env::remove_var("AZC_AZ_BIN"),
-                    }
-                    match &self.prev_cfg {
-                        Some(val) => std::env::set_var("AZURE_CONFIG_DIR", val),
-                        None => std::env::remove_var("AZURE_CONFIG_DIR"),
-                    }
-                }
                 let _ = fs::remove_dir_all(&self.dir);
             }
         }
 
         #[test]
         fn non_refresh_load_overlaps_subscriptions_and_tenants_and_delivers_subscriptions_first() {
-            // `account list` waits until `rest` has started (proving `list_tenants()` was
-            // spawned concurrently before `list_subscriptions(false)` finished!).
-            // Meanwhile `rest` waits until `release-tenants` is touched by the test thread
-            // AFTER receiving `LoadedAccounts::Subscriptions` (proving `Subscriptions` is
-            // published without waiting for `list_tenants()` to finish!).
             let env = FakeLoaderEnv::new(
                 r#"#!/bin/sh
 directory=${0%/*}
@@ -2278,7 +2710,7 @@ case "$*" in
     done
     printf '[{"id":"sub-1","name":"Alpha","tenantId":"tenant-a","isDefault":true}]\n'
     ;;
-  'rest --method get --url https://management.azure.com/tenants?api-version=2022-12-01 --query value[].{tenantId:tenantId,displayName:displayName,defaultDomain:defaultDomain} --output json')
+  'rest --method get --url /tenants?api-version=2022-12-01 --query value[].{tenantId:tenantId,displayName:displayName,defaultDomain:defaultDomain} --output json')
     touch "$directory/tenants-started"
     attempts=0
     while [ ! -f "$directory/release-tenants" ]; do
@@ -2301,10 +2733,11 @@ case "$*" in
 esac
 "#,
             );
-            let azure = AzureCli::from_env();
+            let azure = env.azure.clone();
+            let cache = env.cache();
             let (sender, receiver) = mpsc::channel();
             let dir = env.dir.clone();
-            let handle = thread::spawn(move || load_accounts(&azure, false, &sender));
+            let handle = thread::spawn(move || load_accounts(&azure, Some(&cache), false, &sender));
 
             let first = receiver
                 .recv_timeout(Duration::from_secs(3))
@@ -2334,8 +2767,6 @@ esac
 
         #[test]
         fn refresh_load_finishes_subscriptions_before_starting_tenants() {
-            // With `refresh = true`, `az account list --refresh` mutates local Azure CLI
-            // profile state, so `list_tenants()` MUST NOT start until `--refresh` completes.
             let env = FakeLoaderEnv::new(
                 r#"#!/bin/sh
 directory=${0%/*}
@@ -2345,7 +2776,7 @@ case "$*" in
     printf '[{"id":"sub-1","name":"Alpha","tenantId":"tenant-a","isDefault":true}]\n'
     touch "$directory/refresh-finished"
     ;;
-  'rest --method get --url https://management.azure.com/tenants?api-version=2022-12-01 --query value[].{tenantId:tenantId,displayName:displayName,defaultDomain:defaultDomain} --output json' | \
+  'rest --method get --url /tenants?api-version=2022-12-01 --query value[].{tenantId:tenantId,displayName:displayName,defaultDomain:defaultDomain} --output json' | \
   'account list --all --query [].{tenantId:tenantId,displayName:tenantDisplayName,defaultDomain:tenantDefaultDomain} --output json --only-show-errors')
     if [ ! -f "$directory/refresh-finished" ]; then
       touch "$directory/started-before-refresh"
@@ -2360,9 +2791,9 @@ case "$*" in
 esac
 "#,
             );
-            let azure = AzureCli::from_env();
+            let cache = env.cache();
             let (sender, receiver) = mpsc::channel();
-            assert!(load_accounts(&azure, true, &sender));
+            assert!(load_accounts(&env.azure, Some(&cache), true, &sender));
             assert!(!env.dir.join("started-before-refresh").exists());
 
             let messages: Vec<_> = receiver.try_iter().collect();
@@ -2508,7 +2939,7 @@ case "$*" in
   'account list --output json --only-show-errors')
     printf '[{"id":"sub-1","name":"Alpha","tenantId":"tenant-a","isDefault":true}]\n'
     ;;
-  'rest --method get --url https://management.azure.com/tenants?api-version=2022-12-01 --query value[].{tenantId:tenantId,displayName:displayName,defaultDomain:defaultDomain} --output json')
+  'rest --method get --url /tenants?api-version=2022-12-01 --query value[].{tenantId:tenantId,displayName:displayName,defaultDomain:defaultDomain} --output json')
     printf '[{"tenantId":"tenant-a","displayName":"Tenant A","defaultDomain":"a.example"}]\n'
     ;;
   'account list --all --query [].{tenantId:tenantId,displayName:tenantDisplayName,defaultDomain:tenantDefaultDomain} --output json --only-show-errors')
@@ -2520,19 +2951,25 @@ case "$*" in
 esac
 "#,
             );
-            let azure = AzureCli::from_env();
+            let azure = &env.azure;
+            let cache = env.cache();
             // Warmup
             {
                 let (tx, _rx) = std::sync::mpsc::channel();
                 let _ = fs::remove_dir_all(env.dir.join("azure"));
-                super::load_accounts(&azure, false, &tx);
+                super::load_accounts(azure, Some(&cache), false, &tx);
             }
             let mut load_samples = Vec::with_capacity(5);
             for _ in 0..5 {
                 let _ = fs::remove_dir_all(env.dir.join("azure"));
                 let (tx, rx) = std::sync::mpsc::channel();
                 let start = Instant::now();
-                assert!(super::load_accounts(black_box(&azure), false, &tx));
+                assert!(super::load_accounts(
+                    black_box(azure),
+                    Some(&cache),
+                    false,
+                    &tx
+                ));
                 let elapsed = start.elapsed().as_nanos();
                 let msgs: Vec<_> = rx.try_iter().collect();
                 assert_eq!(msgs.len(), 2);

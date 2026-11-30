@@ -184,6 +184,9 @@ class ContextSwitching(unittest.TestCase):
     def test_ordinary_picker_cannot_select_another_tenants_subscription(self):
         self.session([], b'payments production\r\x03', marker=b'dev-id')
 
+    def test_ctrl_a_exposes_all_tenants_in_ordinary_picker(self):
+        self.session([], b'\x01payments production\r', 'prod-id', b'dev-id')
+
     def test_subscription_shortlist_keeps_cross_tenant_choices(self):
         self.session(['payments'], b'\x1b[B\r', 'prod-id')
 
@@ -245,6 +248,34 @@ class ContextSwitching(unittest.TestCase):
                                 capture_output=True, timeout=10)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assert_calls('prod-id')
+
+    def test_current_and_previous_subscription_commands(self):
+        current = subprocess.run([str(BINARY), '--current'], env=self.env,
+                                 capture_output=True, text=True, timeout=10)
+        self.assertEqual(current.returncode, 0, current.stderr)
+        self.assertEqual(
+            current.stdout.strip(),
+            'Finance (finance-id) in tenant Company Alpha (tenant-a)',
+        )
+        self.log.unlink()
+
+        # Switching from finance-id -> prod-id records finance-id as previous.
+        switched = subprocess.run([str(BINARY), 'payments', 'production'], env=self.env,
+                                  capture_output=True, text=True, timeout=10)
+        self.assertEqual(switched.returncode, 0, switched.stderr)
+        self.assert_calls('prod-id')
+        self.log.unlink()
+
+        # Simulate Azure CLI now having prod-id as active, then run `azc -`.
+        updated_rows = [
+            dict(row, isDefault=(row['id'] == 'prod-id'))
+            for row in ROWS
+        ]
+        env_after = dict(self.env, ACCOUNTS=json.dumps(updated_rows))
+        back = subprocess.run([str(BINARY), '-'], env=env_after,
+                              capture_output=True, text=True, timeout=10)
+        self.assertEqual(back.returncode, 0, back.stderr)
+        self.assert_calls('finance-id')
 
     def test_redirecting_either_stream_disables_picker_recovery(self):
         for args in [['payments'], ['missing'], ['tenant', 'company'], ['tenant', 'missing']]:
